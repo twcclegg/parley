@@ -41,7 +41,7 @@ final class ChatSession {
     private var transcriptRun: DetachedRun?
     private var consumed = 0
     private var requestCounter = 0
-    private var lineBuffer = Data()
+    private var lines = LineSplitter()
     /// Bumped whenever connections are replaced, so work for an old one stops.
     private var generation = 0
 
@@ -184,7 +184,7 @@ final class ChatSession {
         }
         self.output = output
         self.input = input
-        lineBuffer = Data()
+        lines.reset()
         phase = .connected
         Task { await self.follow(output, generation: generation) }
     }
@@ -236,7 +236,7 @@ final class ChatSession {
         if !keepingItems { transcript = Transcript() }
         transcriptRun = run
         consumed = 0
-        lineBuffer = Data()
+        lines.reset()
     }
 
     struct StartError: LocalizedError {
@@ -256,7 +256,9 @@ final class ChatSession {
         attachments = []
         transcript.beginUserTurn(text, images: images)
         do {
-            try await send(Outgoing.user(text, images: images))
+            // Encoded off the main thread: images make this megabytes of base64.
+            let line = try await Task.detached(priority: .userInitiated) { try Outgoing.user(text, images: images).line() }.value
+            try await write(line)
         } catch {
             draft = text
             attachments = images
@@ -300,8 +302,12 @@ final class ChatSession {
     }
 
     private func send(_ message: JSON) async throws {
+        try await write(try message.line())
+    }
+
+    private func write(_ line: Data) async throws {
         guard let input else { throw SSHError.connectionClosed }
-        try await input.write(try message.line())
+        try await input.write(line)
     }
 
     private func nextRequestId(prefix: String) -> String {
@@ -325,12 +331,15 @@ final class ChatSession {
 
     /// Reads complete lines of Claude Code's output.
     private func apply(_ chunk: Data, generation: Int, live: Bool) async {
-        lineBuffer.append(chunk)
-        while let newline = lineBuffer.firstIndex(of: 0x0A) {
-            let line = Data(lineBuffer[lineBuffer.startIndex..<newline])
-            lineBuffer.removeSubrange(lineBuffer.startIndex...newline)
+        let complete = lines.append(chunk)
+        guard !complete.isEmpty else { return }
+        // Parsed off the main thread: Claude Code echoes each message Parley sends, images and
+        // all, so one line can be megabytes.
+        let messages = await Task.detached(priority: .userInitiated) { complete.map(JSON.parseLine) }.value
+        guard generation == self.generation else { return }
+        for (line, message) in zip(complete, messages) {
             consumed += line.count + 1
-            guard let message = JSON.parseLine(line) else { continue }
+            guard let message else { continue }
             if message["type"]?.string == DetachedRun.exitType {
                 await processExited(status: message["status"]?.number.map(Int.init), live: live)
                 return
