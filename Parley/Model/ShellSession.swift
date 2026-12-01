@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import ParleyCore
 import ParleySSH
 import SwiftTerm
 import UIKit
@@ -8,7 +9,9 @@ import UIKit
 /// Claude's suggestions, or anything that needs `sudo` or a password. What's typed here goes
 /// straight to the server's terminal and never to Claude.
 ///
-/// It has its own SSH connection, so it doesn't disturb Claude Code's.
+/// It has its own SSH connection, so it doesn't disturb Claude Code's. When the server has
+/// tmux, the shell runs in a tmux session, so it outlives the connection and reconnecting
+/// returns to it.
 @MainActor @Observable
 final class ShellSession {
     enum Phase: Equatable {
@@ -76,7 +79,8 @@ final class ShellSession {
                 await connection.close()
                 return
             }
-            let channel = try await connection.shell(terminal: SSHTerminal(columns: size.columns, rows: size.rows))
+            // In tmux when the server has it, so what runs here survives the connection closing.
+            let channel = try await connection.exec(SideShell.command, terminal: SSHTerminal(columns: size.columns, rows: size.rows))
             guard generation == self.generation else {
                 await channel.close()
                 await connection.close()

@@ -75,7 +75,7 @@ Run the package tests with `cd ParleyKit && swift test`.
 - A conversation continued from an earlier process (`--resume`) doesn't show messages from before it.
 - **Subagents are summarized.** A subagent's own tool calls aren't shown in the conversation; its result is.
 - **One key per device**, and no SSH agent forwarding, jump hosts or password storage.
-- **The side shell doesn't outlive the connection.** Like any SSH session, it ends when iOS closes the connection in the background; tap **Reconnect**. For something that must keep running, start `tmux` in it.
+- **The side shell lives in tmux when the server has it.** It attaches to a tmux session called `parley`, creating it if needed, so what runs there keeps running when iOS closes the connection in the background; **Reconnect**, from this device or another, picks it up again. tmux's own scrollback replaces the terminal's: use tmux's copy mode to scroll back. Without tmux it's a plain login shell, which ends with the connection.
 - **Run in Shell and several lines.** zsh and bash take a multi-line paste whole and wait for Return. A shell without bracketed paste gets only the first line, so nothing runs unseen.
 
 ## Ideas
