@@ -101,6 +101,11 @@ public final class SSHConnection: @unchecked Sendable {
         try await open(.shell(terminal))
     }
 
+    /// Runs a command on a pseudo-terminal, as `ssh -t host command` does.
+    public func exec(_ command: String, terminal: SSHTerminal) async throws -> SSHExecChannel {
+        try await open(.terminalCommand(command, terminal))
+    }
+
     private func open(_ request: ExecHandler.Request) async throws -> SSHExecChannel {
         let (stdout, stdoutContinuation) = AsyncStream<Data>.makeStream()
         let (stderr, stderrContinuation) = AsyncStream<Data>.makeStream()
@@ -342,6 +347,7 @@ private final class ExecHandler: ChannelInboundHandler {
     enum Request {
         case exec(String)
         case shell(SSHTerminal)
+        case terminalCommand(String, SSHTerminal)
     }
 
     private let request: Request
@@ -372,19 +378,26 @@ private final class ExecHandler: ChannelInboundHandler {
             let exec = SSHChannelRequestEvent.ExecRequest(command: command, wantReply: true)
             context.triggerUserOutboundEvent(exec, promise: nil)
         case .shell(let terminal):
-            let pty = SSHChannelRequestEvent.PseudoTerminalRequest(
-                wantReply: true,
-                term: terminal.type,
-                terminalCharacterWidth: terminal.columns,
-                terminalRowHeight: terminal.rows,
-                terminalPixelWidth: 0,
-                terminalPixelHeight: 0,
-                terminalModes: SSHTerminalModes([:])
-            )
-            context.triggerUserOutboundEvent(pty, promise: nil)
+            context.triggerUserOutboundEvent(Self.pseudoTerminal(terminal), promise: nil)
             context.triggerUserOutboundEvent(SSHChannelRequestEvent.ShellRequest(wantReply: true), promise: nil)
+        case .terminalCommand(let command, let terminal):
+            context.triggerUserOutboundEvent(Self.pseudoTerminal(terminal), promise: nil)
+            let exec = SSHChannelRequestEvent.ExecRequest(command: command, wantReply: true)
+            context.triggerUserOutboundEvent(exec, promise: nil)
         }
         context.fireChannelActive()
+    }
+
+    private static func pseudoTerminal(_ terminal: SSHTerminal) -> SSHChannelRequestEvent.PseudoTerminalRequest {
+        SSHChannelRequestEvent.PseudoTerminalRequest(
+            wantReply: true,
+            term: terminal.type,
+            terminalCharacterWidth: terminal.columns,
+            terminalRowHeight: terminal.rows,
+            terminalPixelWidth: 0,
+            terminalPixelHeight: 0,
+            terminalModes: SSHTerminalModes([:])
+        )
     }
 
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
