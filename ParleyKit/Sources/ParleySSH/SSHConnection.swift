@@ -160,6 +160,29 @@ public final class SSHConnection: @unchecked Sendable {
 
     public var isActive: Bool { channel.isActive }
 
+    /// Whether the server still answers, checked by running `true`. A connection can die without
+    /// either end noticing, for example while the phone sleeps; this finds out within `timeout`.
+    public func ping(timeout: TimeAmount = .seconds(5)) async -> Bool {
+        guard channel.isActive else { return false }
+        let answered = OnceResult(channel.eventLoop.makePromise(of: Void.self))
+        let timer = channel.eventLoop.scheduleTask(in: timeout) { answered.fail(SSHError.connectionClosed) }
+        defer { timer.cancel() }
+        Task {
+            do {
+                let result = try await self.run("true")
+                if result.status == 0 { answered.succeed() } else { answered.fail(SSHError.commandRefused) }
+            } catch {
+                answered.fail(error)
+            }
+        }
+        do {
+            try await answered.future.get()
+            return true
+        } catch {
+            return false
+        }
+    }
+
     public func close() async {
         try? await channel.close()
     }
