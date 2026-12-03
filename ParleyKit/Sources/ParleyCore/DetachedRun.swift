@@ -39,16 +39,24 @@ public struct DetachedRun: Sendable, Equatable {
     public func startCommand(_ claude: ClaudeCommand) -> String {
         // Inside run.sh, $d is the run's folder. Claude Code runs in the background so its pid
         // can be recorded for stopping it; `exec` in its command line keeps that pid Claude's.
+        //
+        // Claude Code reads the fifo through `cat` and a plain pipe. Reading the fifo itself, once
+        // idle it stops reading stdin for good when a single write of more than 8 KB arrives, so
+        // a message with an image hung the run. Through a pipe it reads anything. `<&0` keeps
+        // that pipe as its stdin, which a background command would otherwise lose. The `cat`
+        // ends once nothing has the fifo open for writing.
         let script = """
             d="$1"
             sleep 2147483647 > "$d/in" &
             holder=$!
-            \(claude.backgroundCommand) < "$d/in" > "$d/out" 2> "$d/err" &
-            echo $! > "$d/pid"
-            wait $!
-            status=$?
-            printf '{"type":"\(Self.exitType)","status":%d}\\n' "$status" >> "$d/out"
-            kill "$holder" 2>/dev/null
+            cat "$d/in" | {
+              \(claude.backgroundCommand) <&0 > "$d/out" 2> "$d/err" &
+              echo $! > "$d/pid"
+              wait $!
+              status=$?
+              printf '{"type":"\(Self.exitType)","status":%d}\\n' "$status" >> "$d/out"
+              kill "$holder" 2>/dev/null
+            }
             """
         return Self.sh("""
             d=\(folder)
