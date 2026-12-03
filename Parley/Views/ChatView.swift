@@ -11,7 +11,9 @@ struct ChatView: View {
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 16) {
+                // Not lazy: a lazy stack guesses the heights of rows it hasn't laid out, so
+                // scrolling to the end landed past the content, on a blank screen.
+                VStack(alignment: .leading, spacing: 16) {
                     ForEach(session.transcript.items) { item in
                         TranscriptItemView(item: item, session: session)
                             .id(item.id)
