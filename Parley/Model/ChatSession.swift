@@ -161,7 +161,8 @@ final class ChatSession {
             if sessionId != nil, !hadTranscript, !resumed {
                 transcript.notice("Continuing your last conversation. Earlier messages aren't shown here.")
             }
-            try await send(Outgoing.initialize(requestId: nextRequestId(prefix: "init")))
+            // Straight to the new channel: send() checks the connection, which could start over.
+            try await self.input?.write(try Outgoing.initialize(requestId: nextRequestId(prefix: "init")).line())
         } catch {
             guard generation == self.generation else { return }
             closeConnection()
@@ -207,9 +208,25 @@ final class ChatSession {
 
     /// After the app comes back from the background: reconnect if the connection dropped.
     func resumeIfDropped() async {
-        if case .ended(let reason) = phase, reason != nil, run != nil {
+        switch phase {
+        case .ended(let reason) where reason != nil && run != nil:
             await start(continuing: true)
+        case .connected:
+            _ = await ensureConnected()
+        default:
+            break
         }
+    }
+
+    /// Checks that the connection still answers, and reconnects if it doesn't. A connection can
+    /// die without notice while the phone sleeps; writes to it then go nowhere and never fail.
+    private func ensureConnected() async -> Bool {
+        guard phase == .connected, let connection else { return false }
+        if await connection.ping() { return true }
+        // Something else may have replaced the connection while the ping waited.
+        guard connection === self.connection else { return phase == .connected }
+        await start(continuing: true)
+        return phase == .connected
     }
 
     private func closeConnection() {
@@ -306,7 +323,7 @@ final class ChatSession {
     }
 
     private func write(_ line: Data) async throws {
-        guard let input else { throw SSHError.connectionClosed }
+        guard await ensureConnected(), let input else { throw SSHError.connectionClosed }
         try await input.write(line)
     }
 
