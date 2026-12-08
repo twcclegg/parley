@@ -11,9 +11,8 @@ enum TurnOutcome {
 }
 
 extension ChatSession {
-    /// Connects for an action Siri runs. Reattaches to Claude Code if it's still running on the
-    /// server. Otherwise, only when `starting`, starts it, continuing the last conversation if
-    /// there is one.
+    /// Connects for an action Siri runs, to the server's agent. Starts the agent if it isn't
+    /// running only when `starting`.
     func connectForSiri(starting: Bool) async throws {
         for _ in 0..<60 where phase == .connecting {
             try await Task.sleep(for: .milliseconds(500))
@@ -25,7 +24,7 @@ extension ChatSession {
             throw SiriError.couldNotConnect(nil)
         case .idle, .ended:
             guard hasRunOnServer || starting else { return }
-            await start(continuing: hasRunOnServer || host.lastSessionId != nil)
+            await start()
         }
         if case .ended(let reason) = phase { throw SiriError.couldNotConnect(reason) }
         guard phase == .connected else { throw SiriError.couldNotConnect(nil) }

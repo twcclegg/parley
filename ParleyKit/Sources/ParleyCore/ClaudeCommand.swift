@@ -11,6 +11,9 @@ public struct ClaudeCommand: Sendable, Equatable {
     public var resumeSessionId: String?
     /// `--permission-mode`, or nil for the server's own setting.
     public var permissionMode: String?
+    /// Runs as the machine's one agent: named after the machine, and continuing the session in
+    /// `$PARLEY_RESUME` when it's set.
+    public var asMachineAgent = false
 
     public init(directory: String, executable: String = "", resumeSessionId: String? = nil, permissionMode: String? = nil) {
         self.directory = directory
@@ -51,7 +54,8 @@ public struct ClaudeCommand: Sendable, Equatable {
         let claude = trimmedExecutable.isEmpty ? "claude" : Self.quoteHomePath(trimmedExecutable)
         let script = [
             #"export PATH="$HOME/.local/bin:$HOME/.claude/local:$PATH""#,
-            Self.changeDirectory(directory) + " && exec " + claude + " " + arguments.map(Self.quote).joined(separator: " "),
+            Self.changeDirectory(directory) + " && exec " + claude + " " + arguments.map(Self.quote).joined(separator: " ")
+                + (asMachineAgent ? #" --name "$(hostname -s)" ${PARLEY_RESUME:+--resume "$PARLEY_RESUME"}"# : ""),
         ].joined(separator: "; ")
         return #""${SHELL:-/bin/sh}" -lc "# + Self.quote(script)
     }

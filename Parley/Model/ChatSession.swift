@@ -36,9 +36,9 @@ final class ChatSession {
     /// Follows Claude Code's output on the server.
     private var output: SSHExecChannel?
     /// The Claude Code process on the server, which outlives connections.
-    private var run: DetachedRun?
+    private var run: MachineAgent?
     /// The run the transcript was built from, and how many bytes of its output it has read.
-    private var transcriptRun: DetachedRun?
+    private var transcriptRun: MachineAgent?
     private var consumed = 0
     private var requestCounter = 0
     private var lines = LineSplitter()
@@ -50,7 +50,7 @@ final class ChatSession {
         self.store = store
         self.keys = keys
         self.prompter = prompter
-        self.run = host.runId.map(DetachedRun.init(id:))
+        self.run = host.runId.map(MachineAgent.init(id:))
     }
 
     var canSend: Bool {
@@ -90,9 +90,9 @@ final class ChatSession {
 
     // MARK: - Connecting
 
-    /// Connects to the server. Continuing reattaches to Claude Code if it's still running there,
-    /// or else resumes the last conversation in a new process; otherwise a new conversation starts.
-    func start(continuing: Bool) async {
+    /// Connects to the server's agent, starting it if it isn't running. The agent carries on
+    /// the same conversation however often it starts.
+    func start() async {
         if let current = store.host(host.id) { host = current }
         closeConnection()
         generation += 1
@@ -116,53 +116,41 @@ final class ChatSession {
             }
             self.connection = connection
 
-            if !continuing {
-                if let old = run { _ = try? await connection.run(old.stopCommand) }
-                setRun(nil)
-                transcript = Transcript()
-                transcriptRun = nil
+            let state = MachineAgent.parseState(try await connection.run(MachineAgent.stateCommand).stdout)
+            if case .exited(let ended) = state, transcriptRun == ended {
+                // It stopped while we were away: show the rest of what it said first.
+                let rest = try await connection.run(ended.readCommand(from: consumed))
+                await apply(Data(rest.stdout.utf8), generation: generation, live: false)
             }
 
-            var resumed = false
-            if continuing, let run {
-                switch try await connection.run(run.statusCommand).stdout.trimmingCharacters(in: .whitespacesAndNewlines) {
-                case "running":
-                    try await attach(run, connection: connection, generation: generation)
-                    return
-                case "exited":
-                    // It finished while we were away: show what it said, then carry on in a new process.
-                    if transcriptRun != run { startTranscript(for: run) }
-                    let rest = try await connection.run(run.readCommand(from: consumed))
-                    await apply(Data(rest.stdout.utf8), generation: generation, live: false)
-                    _ = try? await connection.run(run.stopCommand)
-                    resumed = true
-                default:
-                    break
+            let agent: MachineAgent
+            var startedNow = false
+            if case .running(let running) = state {
+                agent = running
+            } else {
+                let command = ClaudeCommand(
+                    directory: host.directory,
+                    executable: host.claudePath,
+                    permissionMode: host.permissionMode
+                )
+                let started = try await connection.run(MachineAgent.startCommand(command))
+                guard case .running(let running) = MachineAgent.parseState(started.stdout) else {
+                    throw StartError(detail: (started.stderr + started.stdout).trimmingCharacters(in: .whitespacesAndNewlines))
                 }
-                setRun(nil)
+                agent = running
+                startedNow = started.stdout.hasPrefix("started")
             }
-
-            let sessionId = continuing ? (transcript.sessionId ?? host.lastSessionId) : nil
-            let run = DetachedRun.new()
-            let command = ClaudeCommand(
-                directory: host.directory,
-                executable: host.claudePath,
-                resumeSessionId: sessionId,
-                permissionMode: host.permissionMode
-            )
-            let started = try await connection.run(run.startCommand(command))
-            guard started.stdout.contains("started") else {
-                throw StartError(detail: (started.stderr + started.stdout).trimmingCharacters(in: .whitespacesAndNewlines))
+            setRun(agent)
+            if transcriptRun != agent {
+                // A run Parley hasn't read: its output starts over. Keep what's shown already.
+                startTranscript(for: agent, keepingItems: true)
             }
-            setRun(run)
-            let hadTranscript = !transcript.items.isEmpty
-            startTranscript(for: run, keepingItems: true)
-            try await attach(run, connection: connection, generation: generation)
-            if sessionId != nil, !hadTranscript, !resumed {
-                transcript.notice("Continuing your last conversation. Earlier messages aren't shown here.")
+            try await attach(agent, connection: connection, generation: generation)
+            if startedNow {
+                // Straight to the new channel: send() checks the connection, which could start
+                // over. Each Claude Code process needs this once.
+                try await input?.write(try Outgoing.initialize(requestId: nextRequestId(prefix: "init")).line())
             }
-            // Straight to the new channel: send() checks the connection, which could start over.
-            try await self.input?.write(try Outgoing.initialize(requestId: nextRequestId(prefix: "init")).line())
         } catch {
             guard generation == self.generation else { return }
             closeConnection()
@@ -174,7 +162,7 @@ final class ChatSession {
 
     /// Opens the channels to a running Claude Code and follows its output from where the
     /// transcript left off, or from the beginning for a transcript that hasn't seen this run.
-    private func attach(_ run: DetachedRun, connection: SSHConnection, generation: Int) async throws {
+    private func attach(_ run: MachineAgent, connection: SSHConnection, generation: Int) async throws {
         if transcriptRun != run { startTranscript(for: run) }
         let output = try await connection.exec(run.followCommand(from: consumed))
         let input = try await connection.exec(run.inputCommand)
@@ -196,21 +184,19 @@ final class ChatSession {
         phase = .ended(nil)
     }
 
-    /// Stops Claude Code on the server.
-    func endSession() async {
-        let connection = self.connection, run = self.run
-        if let connection, let run { _ = try? await connection.run(run.stopCommand) }
-        closeConnection()
-        setRun(nil)
+    /// Stops the agent and starts it again, carrying on the same conversation. For when
+    /// Claude Code is stuck.
+    func restartAgent() async {
+        if let connection { _ = try? await connection.run(MachineAgent.stopCommand) }
         transcript.processEnded()
-        phase = .ended(nil)
+        await start()
     }
 
     /// After the app comes back from the background: reconnect if the connection dropped.
     func resumeIfDropped() async {
         switch phase {
         case .ended(let reason) where reason != nil && run != nil:
-            await start(continuing: true)
+            await start()
         case .connected:
             _ = await ensureConnected()
         default:
@@ -225,7 +211,7 @@ final class ChatSession {
         if await connection.ping() { return true }
         // Something else may have replaced the connection while the ping waited.
         guard connection === self.connection else { return phase == .connected }
-        await start(continuing: true)
+        await start()
         return phase == .connected
     }
 
@@ -242,14 +228,14 @@ final class ChatSession {
         }
     }
 
-    private func setRun(_ run: DetachedRun?) {
+    private func setRun(_ run: MachineAgent?) {
         self.run = run
         store.update(host.id) { $0.runId = run?.id }
         host.runId = run?.id
     }
 
     /// Points the transcript at a run's output, from its start.
-    private func startTranscript(for run: DetachedRun, keepingItems: Bool = false) {
+    private func startTranscript(for run: MachineAgent, keepingItems: Bool = false) {
         if !keepingItems { transcript = Transcript() }
         transcriptRun = run
         consumed = 0
@@ -366,7 +352,7 @@ final class ChatSession {
         for (line, message) in zip(complete, messages) {
             consumed += line.count + 1
             guard let message else { continue }
-            if message["type"]?.string == DetachedRun.exitType {
+            if message["type"]?.string == MachineAgent.exitType {
                 await processExited(status: message["status"]?.number.map(Int.init), live: live)
                 return
             }
@@ -381,9 +367,7 @@ final class ChatSession {
         var detail = ""
         if let connection, let run {
             detail = (try? await connection.run(run.errorsCommand).stdout) ?? ""
-            _ = try? await connection.run(run.stopCommand)
         }
-        setRun(nil)
         closeConnection()
         let reason = endReason(status: status, detail: detail)
         transcript.notice(reason ?? "Claude Code ended the session.", isError: reason != nil)
@@ -443,7 +427,7 @@ final class SessionStore {
     func existing(_ id: Host.ID) -> ChatSession? { sessions[id] }
 
     func remove(_ id: Host.ID) async {
-        await sessions[id]?.endSession()
+        await sessions[id]?.disconnect()
         sessions[id]?.shell.close()
         sessions[id] = nil
     }
