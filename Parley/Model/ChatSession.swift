@@ -4,22 +4,24 @@ import Observation
 import ParleyCore
 import ParleySSH
 
-/// A conversation with Claude Code on one server: the SSH connection, the `claude` process on
-/// the other end, and the transcript built from what it says.
+/// The conversation with the server's Claude Code agent: the SSH connection, the agent in its
+/// tmux session, and the transcript built from what Claude Code saves.
 @MainActor @Observable
 final class ChatSession {
     enum Phase: Equatable {
-        /// Not started; the chat view offers to start or continue.
+        /// Not connected yet.
         case idle
         case connecting
         case connected
-        /// The connection or the process ended. The transcript stays; reconnecting continues.
+        /// The connection ended, or there's no agent. The transcript stays.
         case ended(String?)
     }
 
     private(set) var host: Host
     private(set) var phase: Phase = .idle
     private(set) var transcript = Transcript()
+    /// What the agent's screen shows that the transcript doesn't, such as a menu to answer.
+    private(set) var screen = AgentScreen()
     var draft = ""
     /// Images to send with the next message.
     var attachments: [ImageAttachment] = []
@@ -30,27 +32,29 @@ final class ChatSession {
     /// A terminal on the same server, for running commands yourself.
     @ObservationIgnored private(set) lazy var shell = ShellSession(
         host: { [unowned self] in self.host }, keys: keys, prompter: prompter)
+    /// A terminal showing the agent's own screen, as at the machine.
+    @ObservationIgnored private(set) lazy var agentTerminal = ShellSession(
+        host: { [unowned self] in self.host }, keys: keys, prompter: prompter, command: agent.attachCommand)
+    let agent = TmuxAgent()
     private var connection: SSHConnection?
-    /// Writes to Claude Code's stdin on the server.
-    private var input: SSHExecChannel?
-    /// Follows Claude Code's output on the server.
+    /// Follows the transcript file on the server.
     private var output: SSHExecChannel?
-    /// The Claude Code process on the server, which outlives connections.
-    private var run: MachineAgent?
-    /// The run the transcript was built from, and how many bytes of its output it has read.
-    private var transcriptRun: MachineAgent?
+    /// The transcript file being followed, and how many bytes of it have been read.
+    private var transcriptPath: String?
     private var consumed = 0
-    private var requestCounter = 0
     private var lines = LineSplitter()
     /// Bumped whenever connections are replaced, so work for an old one stops.
     private var generation = 0
+
+    /// Reading a long conversation from the start would take a while; this much of its end is
+    /// plenty to show.
+    private static let initialBytes = 1_500_000
 
     init(host: Host, store: HostStore, keys: DeviceKeyStore, prompter: HostKeyPrompter) {
         self.host = host
         self.store = store
         self.keys = keys
         self.prompter = prompter
-        self.run = host.runId.map(MachineAgent.init(id:))
     }
 
     var canSend: Bool {
@@ -75,23 +79,15 @@ final class ChatSession {
         }
     }
 
-    /// Whether Claude Code may still be running on the server from an earlier connection.
-    var hasRunOnServer: Bool { run != nil }
+    /// Whether Claude is waiting for an answer on its screen.
+    var hasPendingQuestion: Bool { screen.menu != nil }
 
-    var hasPendingQuestion: Bool {
-        transcript.items.contains { item in
-            switch item.kind {
-            case .permission(let request): request.state == .pending
-            case .question(let request): request.state == .pending
-            default: false
-            }
-        }
-    }
+    /// Whether Claude is working on something.
+    var isWorking: Bool { transcript.isBusy || screen.isWorking }
 
     // MARK: - Connecting
 
-    /// Connects to the server's agent, starting it if it isn't running. The agent carries on
-    /// the same conversation however often it starts.
+    /// Connects to the server's agent and follows its conversation.
     func start() async {
         if let current = store.host(host.id) { host = current }
         closeConnection()
@@ -115,42 +111,17 @@ final class ChatSession {
                 return
             }
             self.connection = connection
-
-            let state = MachineAgent.parseState(try await connection.run(MachineAgent.stateCommand).stdout)
-            if case .exited(let ended) = state, transcriptRun == ended {
-                // It stopped while we were away: show the rest of what it said first.
-                let rest = try await connection.run(ended.readCommand(from: consumed))
-                await apply(Data(rest.stdout.utf8), generation: generation, live: false)
+            switch TmuxAgent.parseLocation(try await connection.run(agent.locateCommand).stdout) {
+            case .noSession:
+                throw NoAgent(host: host.displayName, session: agent.session)
+            case .none:
+                break
+            case .file(let path, let size):
+                try await follow(path: path, size: size, connection: connection, generation: generation)
             }
-
-            let agent: MachineAgent
-            var startedNow = false
-            if case .running(let running) = state {
-                agent = running
-            } else {
-                let command = ClaudeCommand(
-                    directory: host.directory,
-                    executable: host.claudePath,
-                    permissionMode: host.permissionMode
-                )
-                let started = try await connection.run(MachineAgent.startCommand(command))
-                guard case .running(let running) = MachineAgent.parseState(started.stdout) else {
-                    throw StartError(detail: (started.stderr + started.stdout).trimmingCharacters(in: .whitespacesAndNewlines))
-                }
-                agent = running
-                startedNow = started.stdout.hasPrefix("started")
-            }
-            setRun(agent)
-            if transcriptRun != agent {
-                // A run Parley hasn't read: its output starts over. Keep what's shown already.
-                startTranscript(for: agent, keepingItems: true)
-            }
-            try await attach(agent, connection: connection, generation: generation)
-            if startedNow {
-                // Straight to the new channel: send() checks the connection, which could start
-                // over. Each Claude Code process needs this once.
-                try await input?.write(try Outgoing.initialize(requestId: nextRequestId(prefix: "init")).line())
-            }
+            guard generation == self.generation else { return }
+            phase = .connected
+            Task { await self.watchScreen(generation: generation) }
         } catch {
             guard generation == self.generation else { return }
             closeConnection()
@@ -160,42 +131,35 @@ final class ChatSession {
         }
     }
 
-    /// Opens the channels to a running Claude Code and follows its output from where the
-    /// transcript left off, or from the beginning for a transcript that hasn't seen this run.
-    private func attach(_ run: MachineAgent, connection: SSHConnection, generation: Int) async throws {
-        if transcriptRun != run { startTranscript(for: run) }
-        let output = try await connection.exec(run.followCommand(from: consumed))
-        let input = try await connection.exec(run.inputCommand)
+    /// Follows a transcript file: from where Parley left off if it's the one already shown,
+    /// else from near its end.
+    private func follow(path: String, size: Int, connection: SSHConnection, generation: Int) async throws {
+        if path != transcriptPath || consumed > size {
+            transcript = Transcript()
+            transcriptPath = path
+            consumed = max(0, size - Self.initialBytes)
+            // Starting mid-line, the first line is a fragment that won't parse, and is skipped.
+            lines.reset()
+        }
+        let output = try await connection.exec(agent.followCommand(path: path, from: consumed))
         guard generation == self.generation else {
             await output.close()
-            await input.close()
             return
         }
         self.output = output
-        self.input = input
-        lines.reset()
-        phase = .connected
-        Task { await self.follow(output, generation: generation) }
+        Task { await self.read(output, generation: generation) }
     }
 
-    /// Leaves Claude Code running on the server and closes the connection.
+    /// Leaves the agent running and closes the connection.
     func disconnect() async {
         closeConnection()
         phase = .ended(nil)
     }
 
-    /// Stops the agent and starts it again, carrying on the same conversation. For when
-    /// Claude Code is stuck.
-    func restartAgent() async {
-        if let connection { _ = try? await connection.run(MachineAgent.stopCommand) }
-        transcript.processEnded()
-        await start()
-    }
-
     /// After the app comes back from the background: reconnect if the connection dropped.
     func resumeIfDropped() async {
         switch phase {
-        case .ended(let reason) where reason != nil && run != nil:
+        case .ended(let reason) where reason != nil:
             await start()
         case .connected:
             _ = await ensureConnected()
@@ -217,35 +181,20 @@ final class ChatSession {
 
     private func closeConnection() {
         generation += 1
-        let input = self.input, output = self.output, connection = self.connection
-        self.input = nil
+        let output = self.output, connection = self.connection
         self.output = nil
         self.connection = nil
         Task {
-            await input?.close()
             await output?.close()
             await connection?.close()
         }
     }
 
-    private func setRun(_ run: MachineAgent?) {
-        self.run = run
-        store.update(host.id) { $0.runId = run?.id }
-        host.runId = run?.id
-    }
-
-    /// Points the transcript at a run's output, from its start.
-    private func startTranscript(for run: MachineAgent, keepingItems: Bool = false) {
-        if !keepingItems { transcript = Transcript() }
-        transcriptRun = run
-        consumed = 0
-        lines.reset()
-    }
-
-    struct StartError: LocalizedError {
-        let detail: String
+    struct NoAgent: LocalizedError {
+        let host: String
+        let session: String
         var errorDescription: String? {
-            "Parley couldn't start Claude Code on the server." + (detail.isEmpty ? "" : "\n\n" + detail)
+            "There's no Claude agent running on \(host). Parley looks for Claude Code in the tmux session '\(session)', which the server's agent service keeps running."
         }
     }
 
@@ -265,137 +214,104 @@ final class ChatSession {
         }
     }
 
-    /// Sends a message as if typed. If it can't be sent, the transcript says so and this throws.
+    /// Types a message into Claude Code, as if at the machine. Pictures go to the server first,
+    /// and their paths go in the message for Claude to open. If it can't be sent, the
+    /// transcript says so and this throws.
     func submit(_ text: String, images: [ImageAttachment] = []) async throws {
-        transcript.beginUserTurn(text, images: images)
         do {
-            // Encoded off the main thread: images make this megabytes of base64.
-            let line = try await Task.detached(priority: .userInitiated) { try Outgoing.user(text, images: images).line() }.value
-            try await write(line)
+            guard await ensureConnected(), let connection else { throw SSHError.connectionClosed }
+            var message = text
+            for image in images {
+                let ext = image.mediaType == "image/png" ? "png" : "jpg"
+                let saved = try await connection.run(TmuxAgent.uploadCommand(name: "\(image.id.uuidString.lowercased()).\(ext)"), input: image.data)
+                let path = saved.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard saved.status == 0, !path.isEmpty else { throw SendError(detail: saved.stderr) }
+                message += (message.isEmpty ? "" : "\n\n") + path
+            }
+            transcript.beginUserTurn(message, images: images)
+            let typed = try await connection.run(agent.typeCommand, input: Data(message.utf8))
+            guard typed.status == 0 else { throw SendError(detail: typed.stderr) }
         } catch {
             transcript.notice("Couldn't send: \(Self.describe(error))", isError: true)
             throw error
         }
     }
 
+    struct SendError: LocalizedError {
+        let detail: String
+        var errorDescription: String? {
+            let detail = detail.trimmingCharacters(in: .whitespacesAndNewlines)
+            return detail.isEmpty ? "The server didn't take the message." : detail
+        }
+    }
+
+    /// Stops what Claude is doing, as Esc does at the machine.
     func interrupt() async {
-        try? await send(Outgoing.interrupt(requestId: nextRequestId(prefix: "interrupt")))
+        await press(["Escape"])
     }
 
-    func allow(_ request: PermissionRequest, always: Bool) async {
-        let rules = always ? request.suggestedRules : []
-        try? await send(Outgoing.allow(requestId: request.requestId, input: request.input, rules: rules))
-        transcript.resolvePermission(requestId: request.requestId, state: always ? .allowedAlways : .allowed)
+    /// Answers the menu on Claude's screen with one of its options.
+    func choose(_ option: Int) async {
+        guard let menu = screen.menu, menu.options.indices.contains(option) else { return }
+        screen.menu = nil
+        await press(menu.keys(choosing: option))
+        await refreshScreen()
     }
 
-    func deny(_ request: PermissionRequest) async {
-        try? await send(Outgoing.deny(requestId: request.requestId, message: "The user declined in Parley."))
-        transcript.resolvePermission(requestId: request.requestId, state: .denied)
-    }
-
-    func answer(_ request: QuestionRequest, with answers: [String: String]) async {
-        var input = request.input.object ?? [:]
-        input["answers"] = .object(answers.mapValues { .string($0) })
-        try? await send(Outgoing.allow(requestId: request.requestId, input: .object(input)))
-        transcript.resolveQuestion(requestId: request.requestId, state: .answered(answers))
-    }
-
-    func decline(_ request: QuestionRequest) async {
-        try? await send(Outgoing.deny(requestId: request.requestId, message: "The user declined in Parley to answer."))
-        transcript.resolveQuestion(requestId: request.requestId, state: .declined)
-    }
-
-    func setPermissionMode(_ mode: PermissionMode) async {
-        store.update(host.id) { $0.permissionMode = mode.rawValue }
-        host.permissionMode = mode.rawValue
-        guard phase == .connected else { return }
-        try? await send(Outgoing.setPermissionMode(requestId: nextRequestId(prefix: "mode"), mode: mode.rawValue))
-        transcript.setPermissionMode(mode.rawValue)
-    }
-
-    private func send(_ message: JSON) async throws {
-        try await write(try message.line())
-    }
-
-    private func write(_ line: Data) async throws {
-        guard await ensureConnected(), let input else { throw SSHError.connectionClosed }
-        try await input.write(line)
-    }
-
-    private func nextRequestId(prefix: String) -> String {
-        requestCounter += 1
-        return "\(prefix)-\(requestCounter)"
+    private func press(_ keys: [String]) async {
+        guard await ensureConnected(), let connection else { return }
+        _ = try? await connection.run(agent.keysCommand(keys))
     }
 
     // MARK: - Reading
 
-    private func follow(_ output: SSHExecChannel, generation: Int) async {
+    private func read(_ output: SSHExecChannel, generation: Int) async {
         for await chunk in output.stdout {
             guard generation == self.generation else { return }
-            await apply(chunk, generation: generation, live: true)
+            await apply(chunk, generation: generation)
         }
         guard generation == self.generation else { return }
-        // The output ended without Claude Code exiting: the connection dropped. Claude Code
-        // carries on, and reconnecting picks up where this left off.
         closeConnection()
-        phase = .ended("The connection was lost. Claude Code is still running on the server.")
+        phase = .ended("The connection was lost. Claude carries on on the server.")
     }
 
-    /// Reads complete lines of Claude Code's output.
-    private func apply(_ chunk: Data, generation: Int, live: Bool) async {
+    /// Reads complete lines of the transcript file.
+    private func apply(_ chunk: Data, generation: Int) async {
         let complete = lines.append(chunk)
         guard !complete.isEmpty else { return }
-        // Parsed off the main thread: Claude Code echoes each message Parley sends, images and
-        // all, so one line can be megabytes.
-        let messages = await Task.detached(priority: .userInitiated) { complete.map(JSON.parseLine) }.value
+        // Parsed off the main thread: a line with a picture in it can be megabytes.
+        let messages = await Task.detached(priority: .userInitiated) {
+            complete.map { JSON.parseLine($0).flatMap(SessionLog.message(from:)) }
+        }.value
         guard generation == self.generation else { return }
         for (line, message) in zip(complete, messages) {
             consumed += line.count + 1
-            guard let message else { continue }
-            if message["type"]?.string == MachineAgent.exitType {
-                await processExited(status: message["status"]?.number.map(Int.init), live: live)
-                return
+            if let message { _ = transcript.apply(message) }
+        }
+    }
+
+    /// Keeps an eye on the agent's screen while connected: for menus to answer, and for a
+    /// new transcript file, as after /clear.
+    private func watchScreen(generation: Int) async {
+        var ticks = 0
+        while generation == self.generation, phase == .connected {
+            await refreshScreen()
+            ticks += 1
+            if ticks % 10 == 0, let connection,
+                case .file(let path, let size)? = try? TmuxAgent.parseLocation(await connection.run(agent.locateCommand).stdout),
+                path != transcriptPath
+            {
+                output.map { channel in Task { await channel.close() } }
+                try? await follow(path: path, size: size, connection: connection, generation: generation)
             }
-            await handle(message)
+            try? await Task.sleep(for: .seconds(1.5))
         }
     }
 
-    /// Claude Code exited on the server.
-    private func processExited(status: Int?, live: Bool) async {
-        transcript.processEnded()
-        guard live else { return }
-        var detail = ""
-        if let connection, let run {
-            detail = (try? await connection.run(run.errorsCommand).stdout) ?? ""
-        }
-        closeConnection()
-        let reason = endReason(status: status, detail: detail)
-        transcript.notice(reason ?? "Claude Code ended the session.", isError: reason != nil)
-        phase = .ended(reason)
-    }
-
-    private func handle(_ message: JSON) async {
-        for effect in transcript.apply(message) {
-            switch effect {
-            case .sessionStarted(let id):
-                store.update(host.id) { $0.lastSessionId = id }
-                host.lastSessionId = id
-            case .unsupportedControlRequest(let requestId):
-                try? await send(Outgoing.controlError(requestId: requestId, message: "Parley doesn't support this request."))
-            }
-        }
-    }
-
-    private func endReason(status: Int?, detail: String) -> String? {
-        let detail = detail.trimmingCharacters(in: .whitespacesAndNewlines)
-        if status == 127 || detail.contains("command not found") || detail.contains("not found") && transcript.sessionId == nil {
-            return "Claude Code wasn't found on the server. Install it there, or set its path in the server's settings."
-                + (detail.isEmpty ? "" : "\n\n" + detail)
-        }
-        if let status, status != 0 {
-            return "Claude Code exited with status \(status)." + (detail.isEmpty ? "" : "\n\n" + detail)
-        }
-        return nil
+    private func refreshScreen() async {
+        guard let connection, let text = try? await connection.run(agent.screenCommand).stdout else { return }
+        let parsed = AgentScreen.parse(text)
+        if parsed != screen { screen = parsed }
     }
 
     static func describe(_ error: Error) -> String {

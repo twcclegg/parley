@@ -157,6 +157,17 @@ public final class SSHConnection: @unchecked Sendable {
         return (await exec.exitStatus, stdout, stderr)
     }
 
+    /// Runs a command with `input` on its stdin, to completion.
+    public func run(_ command: String, input: Data) async throws -> (status: Int?, stdout: String, stderr: String) {
+        let exec = try await exec(command)
+        try await exec.write(input)
+        await exec.closeInput()
+        async let out = Self.collect(exec.stdout)
+        async let err = Self.collect(exec.stderr)
+        let (stdout, stderr) = await (out, err)
+        return (await exec.exitStatus, stdout, stderr)
+    }
+
     private static func collect(_ stream: AsyncStream<Data>) async -> String {
         var data = Data()
         for await chunk in stream { data.append(chunk) }

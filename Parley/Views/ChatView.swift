@@ -4,7 +4,7 @@ import SwiftUI
 struct ChatView: View {
     @Bindable var session: ChatSession
     @State private var followsEnd = true
-    @State private var confirmingRestart = false
+    @State private var showingAgentScreen = false
     @State private var showingShell = false
 
     var body: some View {
@@ -16,6 +16,10 @@ struct ChatView: View {
                     ForEach(session.transcript.items) { item in
                         TranscriptItemView(item: item, session: session)
                             .id(item.id)
+                    }
+                    if let menu = session.screen.menu {
+                        ScreenMenuCard(menu: menu, session: session) { showingAgentScreen = true }
+                            .id("menu")
                     }
                     if showsWorking {
                         WorkingIndicator()
@@ -63,23 +67,9 @@ struct ChatView: View {
                 }
             }
             ToolbarItem(placement: .topBarTrailing) {
-                Button("Shell", systemImage: "apple.terminal") { showingShell = true }
-            }
-            ToolbarItem(placement: .topBarTrailing) {
-                Menu("Conversation", systemImage: "ellipsis") {
-                    Picker(selection: permissionModeBinding) {
-                        ForEach(PermissionMode.allCases) { mode in
-                            Text(mode.title).tag(Optional(mode))
-                        }
-                    } label: {
-                        Label("Permissions", systemImage: "hand.raised")
-                    }
-                    .pickerStyle(.menu)
-                    if session.phase == .connected {
-                        Button("Restart Claude", systemImage: "arrow.clockwise", role: .destructive) {
-                            confirmingRestart = true
-                        }
-                    }
+                Menu("Terminal", systemImage: "apple.terminal") {
+                    Button("Claude's Screen", systemImage: "sparkles.rectangle.stack") { showingAgentScreen = true }
+                    Button("Shell", systemImage: "terminal") { showingShell = true }
                 }
             }
         }
@@ -89,37 +79,31 @@ struct ChatView: View {
                 .presentationDetents([.large, .medium])
                 .presentationBackgroundInteraction(.enabled(upThrough: .medium))
         }
+        .sheet(isPresented: $showingAgentScreen) {
+            ShellView(shell: session.agentTerminal, hostName: "Claude on \(session.host.displayName)")
+                .presentationDetents([.large, .medium])
+                .presentationBackgroundInteraction(.enabled(upThrough: .medium))
+        }
         .environment(\.runInShell) { command in
             session.shell.insert(command)
             showingShell = true
         }
-        .confirmationDialog("Restart Claude?", isPresented: $confirmingRestart, titleVisibility: .visible) {
-            Button("Restart Claude", role: .destructive) { Task { await session.restartAgent() } }
-        } message: {
-            Text("Claude Code stops what it's doing on \(session.host.displayName) and starts again, carrying on the same conversation. Use this when it's stuck.")
-        }
         .task {
-            // There's one agent per server: always connect to it, starting it if need be.
+            // There's one agent per server: always connect to it.
             if session.phase == .idle { await session.start() }
         }
     }
 
     private var showsWorking: Bool {
-        guard session.transcript.isBusy, !session.hasPendingQuestion else { return false }
+        guard session.isWorking, !session.hasPendingQuestion else { return false }
         // While text is streaming in, the text itself shows that Claude is working.
         if case .assistant(let text) = session.transcript.items.last?.kind, !text.isEmpty { return false }
         return true
     }
 
-    private var permissionModeBinding: Binding<PermissionMode?> {
-        Binding(
-            get: { PermissionMode(rawValue: session.transcript.permissionMode ?? session.host.permissionMode ?? "") },
-            set: { mode in if let mode { Task { await session.setPermissionMode(mode) } } }
-        )
-    }
 }
 
-/// Shown before the first message: start fresh or pick up where you left off.
+/// Shown before there's anything in the conversation.
 private struct StartView: View {
     let session: ChatSession
 
@@ -158,7 +142,7 @@ private struct ConnectionBanner: View {
             .parleyGlass()
         case .ended:
             HStack(spacing: 12) {
-                Text(session.hasRunOnServer ? "Disconnected · still running" : "Disconnected").font(.subheadline)
+                Text("Disconnected").font(.subheadline)
                 Button("Reconnect") { Task { await session.start() } }
                     .buttonStyle(.parleyGlassProminent)
             }
