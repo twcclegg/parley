@@ -271,15 +271,24 @@ final class ChatSession {
         guard !text.isEmpty || !images.isEmpty, phase == .connected else { return }
         draft = ""
         attachments = []
+        do {
+            try await submit(text, images: images)
+        } catch {
+            draft = text
+            attachments = images
+        }
+    }
+
+    /// Sends a message as if typed. If it can't be sent, the transcript says so and this throws.
+    func submit(_ text: String, images: [ImageAttachment] = []) async throws {
         transcript.beginUserTurn(text, images: images)
         do {
             // Encoded off the main thread: images make this megabytes of base64.
             let line = try await Task.detached(priority: .userInitiated) { try Outgoing.user(text, images: images).line() }.value
             try await write(line)
         } catch {
-            draft = text
-            attachments = images
             transcript.notice("Couldn't send: \(Self.describe(error))", isError: true)
+            throw error
         }
     }
 
@@ -424,6 +433,7 @@ final class SessionStore {
     private var sessions: [Host.ID: ChatSession] = [:]
 
     func session(for host: Host, store: HostStore, keys: DeviceKeyStore, prompter: HostKeyPrompter) -> ChatSession {
+        AppModel.shared.noteOpened(host)
         if let session = sessions[host.id] { return session }
         let session = ChatSession(host: host, store: store, keys: keys, prompter: prompter)
         sessions[host.id] = session

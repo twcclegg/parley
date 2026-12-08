@@ -24,8 +24,14 @@ targets:
     platform: auto
     supportedDestinations: [iOS, visionOS]
     sources:
-      - Parley
+      - path: Parley
+        excludes:
+          - Skills.skillsbundle
       - Icon
+      # Siri's guide to Parley's actions, compiled by Xcode into the app.
+      - path: Parley/Skills.skillsbundle
+        type: file
+        buildPhase: resources
     dependencies:
       - package: ParleyKit
         product: ParleyCore
