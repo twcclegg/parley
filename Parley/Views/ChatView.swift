@@ -4,8 +4,7 @@ import SwiftUI
 struct ChatView: View {
     @Bindable var session: ChatSession
     @State private var followsEnd = true
-    @State private var confirmingNew = false
-    @State private var confirmingEnd = false
+    @State private var confirmingRestart = false
     @State private var showingShell = false
 
     var body: some View {
@@ -66,12 +65,6 @@ struct ChatView: View {
             }
             ToolbarItem(placement: .topBarTrailing) {
                 Menu("Conversation", systemImage: "ellipsis") {
-                    Button("New Conversation", systemImage: "square.and.pencil") { confirmingNew = true }
-                    if session.host.lastSessionId != nil {
-                        Button("Continue Last Conversation", systemImage: "arrow.uturn.forward") {
-                            Task { await session.start(continuing: true) }
-                        }
-                    }
                     Picker(selection: permissionModeBinding) {
                         ForEach(PermissionMode.allCases) { mode in
                             Text(mode.title).tag(Optional(mode))
@@ -81,8 +74,8 @@ struct ChatView: View {
                     }
                     .pickerStyle(.menu)
                     if session.phase == .connected {
-                        Button("End Session", systemImage: "stop.circle", role: .destructive) {
-                            confirmingEnd = true
+                        Button("Restart Claude", systemImage: "arrow.clockwise", role: .destructive) {
+                            confirmingRestart = true
                         }
                     }
                 }
@@ -98,21 +91,14 @@ struct ChatView: View {
             session.shell.insert(command)
             showingShell = true
         }
-        .confirmationDialog("Start a new conversation?", isPresented: $confirmingNew, titleVisibility: .visible) {
-            Button("New Conversation") { Task { await session.start(continuing: false) } }
+        .confirmationDialog("Restart Claude?", isPresented: $confirmingRestart, titleVisibility: .visible) {
+            Button("Restart Claude", role: .destructive) { Task { await session.restartAgent() } }
         } message: {
-            Text("Claude Code stops working on the current conversation. It stays on the server; you can continue it later from Claude Code.")
-        }
-        .confirmationDialog("End this session?", isPresented: $confirmingEnd, titleVisibility: .visible) {
-            Button("End Session", role: .destructive) { Task { await session.endSession() } }
-        } message: {
-            Text("Claude Code stops on the server. Until then it keeps working while Parley is closed.")
+            Text("Claude Code stops what it's doing on \(session.host.displayName) and starts again, carrying on the same conversation. Use this when it's stuck.")
         }
         .task {
-            // Claude Code left running on the server: pick it straight back up.
-            if session.phase == .idle, session.hasRunOnServer {
-                await session.start(continuing: true)
-            }
+            // There's one agent per server: always connect to it, starting it if need be.
+            if session.phase == .idle { await session.start() }
         }
     }
 
@@ -138,18 +124,7 @@ private struct StartView: View {
     var body: some View {
         switch session.phase {
         case .idle:
-            ContentUnavailableView {
-                Label(session.host.displayName, systemImage: "bubble.left.and.text.bubble.right")
-            } description: {
-                Text("Claude Code runs on the server in \(session.host.directory).")
-            } actions: {
-                Button("New Conversation") { Task { await session.start(continuing: false) } }
-                    .buttonStyle(.parleyGlassProminent)
-                if session.host.lastSessionId != nil {
-                    Button("Continue Last Conversation") { Task { await session.start(continuing: true) } }
-                        .buttonStyle(.parleyGlass)
-                }
-            }
+            ProgressView("Connecting to \(session.host.hostname)…")
         case .connecting:
             ProgressView("Connecting to \(session.host.hostname)…")
         case .connected:
@@ -182,7 +157,7 @@ private struct ConnectionBanner: View {
         case .ended:
             HStack(spacing: 12) {
                 Text(session.hasRunOnServer ? "Disconnected · still running" : "Disconnected").font(.subheadline)
-                Button("Reconnect") { Task { await session.start(continuing: session.transcript.sessionId != nil) } }
+                Button("Reconnect") { Task { await session.start() } }
                     .buttonStyle(.parleyGlassProminent)
             }
             .padding(.leading, 16)

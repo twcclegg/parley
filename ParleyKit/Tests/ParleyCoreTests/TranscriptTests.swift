@@ -153,7 +153,7 @@ import Testing
     }
 }
 
-@Suite(.serialized) struct DetachedRunTests {
+@Suite(.serialized) struct MachineAgentTests {
     /// Runs a command the way sshd would, with HOME set to a scratch folder.
     private func sh(_ command: String, home: URL, input: String? = nil) throws -> String {
         let process = Process()
@@ -181,31 +181,50 @@ import Testing
         Issue.record("timed out")
     }
 
-    @Test func claudeOutlivesTheConnectionsThatTalkToIt() throws {
+    @Test func theAgentOutlivesConnectionsAndCarriesOnItsConversation() throws {
         let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: home) }
-        // Stands in for claude: echoes each line, and exits with status 3 on "quit".
+        // Stands in for claude: notes its arguments, reports a session, echoes each line, and
+        // exits with status 3 on "quit".
         let fake = home.appendingPathComponent("fake-claude")
-        try "#!/bin/sh\nwhile read l; do echo \"$l\"; [ \"$l\" = quit ] && exit 3; done\n"
+        try """
+            #!/bin/sh
+            echo "$*" >> "$HOME/args"
+            echo '{"session_id":"s-1"}'
+            while read l; do echo "$l"; [ "$l" = quit ] && exit 3; done
+            """
             .write(to: fake, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fake.path)
-
-        let run = DetachedRun.new()
         let claude = ClaudeCommand(directory: "~", executable: fake.path)
-        #expect(try sh(run.startCommand(claude), home: home) == "started\n")
-        try waitFor { try sh(run.statusCommand, home: home) == "running\n" }
+        let session = "{\"session_id\":\"s-1\"}\n"
+
+        #expect(try sh(MachineAgent.stateCommand, home: home) == "missing\n")
+        #expect(try sh(MachineAgent.startCommand(claude, id: "a1"), home: home) == "started a1\n")
+        #expect(try sh(MachineAgent.stateCommand, home: home) == "running a1\n")
+        // Only ever one agent: starting again finds it.
+        #expect(try sh(MachineAgent.startCommand(claude, id: "a2"), home: home) == "running a1\n")
 
         // Two connections in turn; the first one closing mustn't end Claude.
-        _ = try sh(run.inputCommand, home: home, input: "one\n")
-        try waitFor { try sh(run.readCommand(from: 0), home: home) == "one\n" }
-        #expect(try sh(run.statusCommand, home: home) == "running\n")
-        _ = try sh(run.inputCommand, home: home, input: "two\nquit\n")
-        try waitFor { try sh(run.statusCommand, home: home) == "exited\n" }
+        let agent = MachineAgent(id: "a1")
+        _ = try sh(agent.inputCommand, home: home, input: "one\n")
+        try waitFor { try sh(agent.readCommand(from: 0), home: home) == session + "one\n" }
+        #expect(try sh(MachineAgent.stateCommand, home: home) == "running a1\n")
+        _ = try sh(agent.inputCommand, home: home, input: "two\nquit\n")
+        try waitFor { try sh(agent.readCommand(from: 0), home: home).hasSuffix("{\"type\":\"parley_exit\",\"status\":3}\n") }
+        #expect(try sh(MachineAgent.stateCommand, home: home) == "exited a1\n")
+        #expect(try sh(agent.readCommand(from: session.utf8.count + 4), home: home) == "two\nquit\n{\"type\":\"parley_exit\",\"status\":3}\n")
 
-        #expect(try sh(run.readCommand(from: 4), home: home) == "two\nquit\n{\"type\":\"parley_exit\",\"status\":3}\n")
-        _ = try sh(run.stopCommand, home: home)
-        #expect(try sh(run.statusCommand, home: home) == "missing\n")
+        // Started again, it carries on the conversation the last run reported.
+        #expect(try sh(MachineAgent.startCommand(claude, id: "a3"), home: home) == "started a3\n")
+        let args = try String(contentsOf: home.appendingPathComponent("args"), encoding: .utf8)
+            .split(separator: "\n").map(String.init)
+        #expect(args.count == 2)
+        #expect(args.first?.contains("--name ") == true)
+        #expect(args.first?.contains("--resume") == false)
+        #expect(args.last?.hasSuffix("--resume s-1") == true)
+        _ = try sh(MachineAgent.stopCommand, home: home)
+        #expect(try sh(MachineAgent.stateCommand, home: home) == "exited a3\n")
     }
 }
 
