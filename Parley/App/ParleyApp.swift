@@ -2,25 +2,22 @@ import SwiftUI
 
 @main
 struct ParleyApp: App {
-    @State private var hosts = HostStore()
-    @State private var keys = DeviceKeyStore()
-    @State private var prompter = HostKeyPrompter(known: KnownHosts())
-    @State private var sessions = SessionStore()
+    private let model = AppModel.shared
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
         WindowGroup {
             HostListView()
-                .environment(hosts)
-                .environment(keys)
-                .environment(prompter)
-                .environment(prompter.known)
-                .environment(sessions)
-                .hostKeyPrompt(prompter)
+                .environment(model.hosts)
+                .environment(model.keys)
+                .environment(model.prompter)
+                .environment(model.prompter.known)
+                .environment(model.sessions)
+                .hostKeyPrompt(model.prompter)
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
-                Task { await sessions.resumeDropped() }
+                Task { await model.sessions.resumeDropped() }
             }
         }
     }
