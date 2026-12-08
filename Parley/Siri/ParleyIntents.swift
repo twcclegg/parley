@@ -75,7 +75,7 @@ private func host(for server: ServerEntity?) throws -> Host {
 @MainActor
 private func lastReply(on server: ServerEntity?) async throws -> String {
     let session = AppModel.shared.session(for: try host(for: server))
-    if session.transcript.lastReply == nil { try await session.connectForSiri(starting: false) }
+    if session.transcript.lastReply == nil { try await session.connectForSiri() }
     guard let reply = session.transcript.lastReply else { throw SiriError.nothingYet }
     return reply
 }
@@ -113,7 +113,7 @@ struct SendToClaudeIntent: AppIntent, LongRunningIntent {
     func perform() async throws -> some IntentResult & ProvidesDialog {
         let host = try host(for: server)
         let session = AppModel.shared.session(for: host)
-        try await session.connectForSiri(starting: true)
+        try await session.connectForSiri()
         try await session.submit(message)
         _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])
 

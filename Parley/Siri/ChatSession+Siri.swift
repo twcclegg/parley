@@ -11,9 +11,8 @@ enum TurnOutcome {
 }
 
 extension ChatSession {
-    /// Connects for an action Siri runs, to the server's agent. Starts the agent if it isn't
-    /// running only when `starting`.
-    func connectForSiri(starting: Bool) async throws {
+    /// Connects for an action Siri runs, to the server's agent.
+    func connectForSiri() async throws {
         for _ in 0..<60 where phase == .connecting {
             try await Task.sleep(for: .milliseconds(500))
         }
@@ -23,7 +22,6 @@ extension ChatSession {
         case .connecting:
             throw SiriError.couldNotConnect(nil)
         case .idle, .ended:
-            guard hasRunOnServer || starting else { return }
             await start()
         }
         if case .ended(let reason) = phase { throw SiriError.couldNotConnect(reason) }
@@ -37,8 +35,8 @@ extension ChatSession {
         let deadline = clock.now + timeout
         while clock.now < deadline {
             if case .ended(let reason) = phase { return .ended(reason) }
-            if transcript.isWaitingForYou { return .needsYou }
-            if !transcript.isBusy { return .finished }
+            if hasPendingQuestion { return .needsYou }
+            if !isWorking { return .finished }
             update(currentActivity)
             try await Task.sleep(for: .seconds(1))
         }

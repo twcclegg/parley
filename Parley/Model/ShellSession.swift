@@ -27,6 +27,8 @@ final class ShellSession {
     private let host: () -> Host
     private let keys: DeviceKeyStore
     private let prompter: HostKeyPrompter
+    /// What runs in the terminal: the side shell, or something like the agent's own screen.
+    private let command: String
     @ObservationIgnored private var connection: SSHConnection?
     @ObservationIgnored private var channel: SSHExecChannel?
     @ObservationIgnored private var generation = 0
@@ -45,8 +47,9 @@ final class ShellSession {
         return view
     }()
 
-    init(host: @escaping () -> Host, keys: DeviceKeyStore, prompter: HostKeyPrompter) {
+    init(host: @escaping () -> Host, keys: DeviceKeyStore, prompter: HostKeyPrompter, command: String = SideShell.command) {
         self.host = host
+        self.command = command
         self.keys = keys
         self.prompter = prompter
     }
@@ -80,7 +83,7 @@ final class ShellSession {
                 return
             }
             // In tmux when the server has it, so what runs here survives the connection closing.
-            let channel = try await connection.exec(SideShell.command, terminal: SSHTerminal(columns: size.columns, rows: size.rows))
+            let channel = try await connection.exec(command, terminal: SSHTerminal(columns: size.columns, rows: size.rows))
             guard generation == self.generation else {
                 await channel.close()
                 await connection.close()

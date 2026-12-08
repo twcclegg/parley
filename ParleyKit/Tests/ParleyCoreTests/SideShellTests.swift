@@ -34,7 +34,9 @@ import Testing
         #expect(try run(withTmux: true) == "tmux new-session -A -s parley\n")
     }
 
-    @Test func fallsBackToTheLoginShellWithoutTmux() throws {
+    // The command also looks in Homebrew's folders, so a Mac with tmux there can't hide it.
+    @Test(.enabled(if: !["/opt/homebrew/bin/tmux", "/usr/local/bin/tmux"].contains { FileManager.default.fileExists(atPath: $0) }))
+    func fallsBackToTheLoginShellWithoutTmux() throws {
         #expect(try run(withTmux: false) == "login shell -l\n")
     }
 }

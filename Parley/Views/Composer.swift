@@ -61,7 +61,7 @@ struct Composer: View {
                     }
                     .parleyGlass(interactive: true, in: .rect(cornerRadius: 22))
 
-                    if session.transcript.isBusy && session.draft.isEmpty && session.attachments.isEmpty {
+                    if session.isWorking && session.draft.isEmpty && session.attachments.isEmpty {
                         Button("Stop", systemImage: "stop.fill") {
                             Task { await session.interrupt() }
                         }

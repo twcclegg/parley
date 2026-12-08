@@ -15,10 +15,9 @@ struct TranscriptItemView: View {
             if !text.isEmpty { ThinkingView(text: text) }
         case .tool(let call):
             ToolCallView(call: call)
-        case .permission(let request):
-            PermissionCard(request: request, session: session)
-        case .question(let request):
-            QuestionCard(request: request, session: session)
+        case .permission, .question:
+            // Claude asks on its screen instead: see ScreenMenuCard.
+            EmptyView()
         case .notice(let text, let isError):
             Text(text)
                 .font(.footnote)
@@ -174,159 +173,35 @@ private struct ToolCallView: View {
     }
 }
 
-private struct PermissionCard: View {
-    let request: PermissionRequest
+/// A menu on Claude's screen waiting for an answer, such as a request to allow a tool, with
+/// its options as buttons. Choosing one presses the keys someone at the machine would.
+struct ScreenMenuCard: View {
+    let menu: AgentScreen.Menu
     let session: ChatSession
-    @Environment(\.runInShell) private var runInShell
+    var openTerminal: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Label(title, systemImage: "hand.raised.fill")
+            Label("Claude is asking", systemImage: "hand.raised.fill")
                 .font(.subheadline.weight(.semibold))
-            if !request.summary.isEmpty {
-                Text(request.summary)
-                    .font(.system(.callout, design: .monospaced))
+            if !menu.prompt.isEmpty {
+                Text(menu.prompt)
+                    .font(.callout)
                     .textSelection(.enabled)
             }
-            if let description = request.description, description != request.summary {
-                Text(description).font(.footnote).foregroundStyle(.secondary)
-            }
-            if request.toolName == "ExitPlanMode", let plan = request.input["plan"]?.string {
-                MarkdownText(text: plan)
-            }
-            if request.toolName == "Bash", request.state == .pending, let command = request.input["command"]?.string,
-                let runInShell
-            {
-                Button("Run It Myself in Shell", systemImage: "apple.terminal") { runInShell(command) }
-                    .font(.footnote)
-            }
-            switch request.state {
-            case .pending:
-                ParleyGlassGroup(spacing: 8) {
-                    HStack(spacing: 8) {
-                        Button("Deny", role: .destructive) { Task { await session.deny(request) } }
-                            .buttonStyle(.parleyGlass)
-                        if !request.suggestedRules.isEmpty {
-                            Button("Always Allow") { Task { await session.allow(request, always: true) } }
-                                .buttonStyle(.parleyGlass)
-                        }
-                        Button("Allow") { Task { await session.allow(request, always: false) } }
-                            .buttonStyle(.parleyGlassProminent)
-                    }
+            ForEach(Array(menu.options.enumerated()), id: \.offset) { index, option in
+                Button {
+                    Task { await session.choose(index) }
+                } label: {
+                    Text(option)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .disabled(session.phase != .connected)
-            case .allowed:
-                outcome("Allowed", "checkmark")
-            case .allowedAlways:
-                outcome("Always allowed", "checkmark.seal")
-            case .denied:
-                outcome("Denied", "xmark")
-            case .cancelled:
-                outcome("No longer needed", "minus.circle")
+                .buttonStyle(ParleyGlassButtonStyle(prominent: index == menu.selected))
             }
+            Button("Open Claude's Screen", systemImage: "apple.terminal", action: openTerminal)
+                .font(.footnote)
         }
         .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .parleyGlass(tint: request.state == .pending ? .orange.opacity(0.25) : .clear, in: .rect(cornerRadius: 20))
-    }
-
-    private var title: String {
-        request.toolName == "ExitPlanMode" ? "Claude has a plan" : "Claude wants to use \(request.displayName)"
-    }
-
-    private func outcome(_ text: String, _ symbol: String) -> some View {
-        Label(text, systemImage: symbol).font(.footnote).foregroundStyle(.secondary)
-    }
-}
-
-private struct QuestionCard: View {
-    let request: QuestionRequest
-    let session: ChatSession
-    @State private var chosen: [String: Set<String>] = [:]
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            ForEach(request.questions) { question in
-                VStack(alignment: .leading, spacing: 8) {
-                    if let header = question.header {
-                        Text(header.uppercased()).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                    }
-                    Text(question.question).font(.subheadline.weight(.semibold))
-                    ForEach(question.options) { option in
-                        optionButton(option, in: question)
-                    }
-                }
-            }
-            switch request.state {
-            case .pending:
-                HStack {
-                    Button("Skip", role: .cancel) { Task { await session.decline(request) } }
-                        .buttonStyle(.parleyGlass)
-                    Spacer()
-                    if needsSubmit {
-                        Button("Send Answers") { submit() }
-                            .buttonStyle(.parleyGlassProminent)
-                            .disabled(!allAnswered)
-                    }
-                }
-                .disabled(session.phase != .connected)
-            case .answered(let answers):
-                Label(answers.isEmpty ? "Answered" : answers.values.sorted().joined(separator: ", "), systemImage: "checkmark")
-                    .font(.footnote).foregroundStyle(.secondary)
-            case .declined:
-                Label("Skipped", systemImage: "xmark").font(.footnote).foregroundStyle(.secondary)
-            case .cancelled:
-                Label("No longer needed", systemImage: "minus.circle").font(.footnote).foregroundStyle(.secondary)
-            }
-        }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .parleyGlass(tint: request.state == .pending ? .blue.opacity(0.2) : .clear, in: .rect(cornerRadius: 20))
-    }
-
-    private func optionButton(_ option: QuestionRequest.Option, in question: QuestionRequest.Question) -> some View {
-        let selected = chosen[question.question, default: []].contains(option.label)
-        return Button {
-            guard request.state == .pending else { return }
-            if question.multiSelect {
-                chosen[question.question, default: []].formSymmetricDifference([option.label])
-            } else {
-                chosen[question.question] = [option.label]
-                if !needsSubmit { submit() }
-            }
-        } label: {
-            HStack(alignment: .top, spacing: 10) {
-                Image(systemName: selected ? (question.multiSelect ? "checkmark.square.fill" : "largecircle.fill.circle") : (question.multiSelect ? "square" : "circle"))
-                    .foregroundStyle(.tint)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(option.label)
-                    if let description = option.description {
-                        Text(description).font(.footnote).foregroundStyle(.secondary)
-                    }
-                }
-                Spacer(minLength: 0)
-            }
-            .contentShape(.rect)
-        }
-        .buttonStyle(.plain)
-        .disabled(request.state != .pending || session.phase != .connected)
-    }
-
-    /// One single-choice question sends as soon as you pick; anything more waits for Send.
-    private var needsSubmit: Bool {
-        request.questions.count > 1 || request.questions.contains(where: \.multiSelect)
-    }
-
-    private var allAnswered: Bool {
-        request.questions.allSatisfy { !(chosen[$0.question] ?? []).isEmpty }
-    }
-
-    private func submit() {
-        var answers: [String: String] = [:]
-        for question in request.questions {
-            let labels = question.options.map(\.label).filter { chosen[question.question, default: []].contains($0) }
-            answers[question.question] = labels.joined(separator: ", ")
-        }
-        Task { await session.answer(request, with: answers) }
+        .parleyGlass()
     }
 }
