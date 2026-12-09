@@ -11,10 +11,31 @@ import Foundation
 public struct TmuxAgent: Sendable, Equatable {
     /// The tmux session Claude Code runs in.
     public var session: String
+    /// The conversation to follow, when it isn't simply the newest in the pane's folder.
+    public var sessionId: String?
+    /// What to run in a new tmux session when there isn't one, such as `claude attach <id>`
+    /// for a background agent. Nil for the machine's agent, which its service keeps running.
+    public var launch: String?
 
-    public init(session: String = "agent") {
+    public init(session: String = "agent", sessionId: String? = nil, launch: String? = nil) {
         self.session = session.isEmpty ? "agent" : session
+        self.sessionId = sessionId
+        self.launch = launch
     }
+
+    /// A background agent, one Claude Code started with `--bg` or from its agent view, opened
+    /// with `claude attach` in a tmux session of Parley's own.
+    public static func background(_ agent: ClaudeAgentInfo) -> TmuxAgent? {
+        guard let id = agent.id else { return nil }
+        let attach = #"export PATH="$HOME/.local/bin:$PATH"; exec claude attach "# + ClaudeCommand.quote(id)
+        return TmuxAgent(
+            session: "parley-" + id,
+            sessionId: agent.sessionId,
+            launch: #""${SHELL:-/bin/sh}" -lc "# + ClaudeCommand.quote(attach))
+    }
+
+    /// Whether this is a background agent rather than the machine's own.
+    public var isBackground: Bool { launch != nil }
 
     /// Where the agent's conversation is saved.
     public enum Transcript: Equatable, Sendable {
@@ -30,14 +51,38 @@ public struct TmuxAgent: Sendable, Equatable {
 
     /// Prints `<size> <path>` for the agent's transcript, or `none`, or `missing`.
     public var locateCommand: String {
-        Self.sh("""
-            tmux has-session -t \(target) 2>/dev/null || { echo missing; exit 0; }
-            dir=$(tmux display-message -p -t \(target) '#{pane_current_path}')
-            projects="$HOME/.claude/projects/$(printf '%s' "$dir" | sed 's/[^A-Za-z0-9]/-/g')"
-            f=$(ls -t "$projects"/*.jsonl 2>/dev/null | head -n 1)
+        let start: String
+        if let launch {
+            start = """
+                if ! tmux has-session -t \(target) 2>/dev/null; then
+                  tmux new-session -d -s \(target) -x 200 -y 50 \(ClaudeCommand.quote(launch)) < /dev/null > /dev/null 2>&1 || { echo missing; exit 0; }
+                  sleep 2
+                fi
+                """
+        } else {
+            start = "tmux has-session -t \(target) 2>/dev/null || { echo missing; exit 0; }"
+        }
+        let find: String
+        if let sessionId {
+            find = #"f=$(ls -t "$HOME"/.claude/projects/*/"# + ClaudeCommand.quote(sessionId + ".jsonl") + " 2>/dev/null | head -n 1)"
+        } else {
+            find = """
+                dir=$(tmux display-message -p -t \(target) '#{pane_current_path}')
+                projects="$HOME/.claude/projects/$(printf '%s' "$dir" | sed 's/[^A-Za-z0-9]/-/g')"
+                f=$(ls -t "$projects"/*.jsonl 2>/dev/null | head -n 1)
+                """
+        }
+        return Self.sh("""
+            \(start)
+            \(find)
             [ -n "$f" ] || { echo none; exit 0; }
             echo "$(wc -c < "$f" | tr -d ' ') $f"
             """)
+    }
+
+    /// Closes Parley's own tmux session for a background agent. The agent carries on.
+    public var closeCommand: String? {
+        launch == nil ? nil : Self.sh("tmux kill-session -t \(target) 2>/dev/null; exit 0")
     }
 
     public static func parseLocation(_ output: String) -> Transcript {
@@ -204,5 +249,37 @@ public enum SessionLog {
         default:
             return nil
         }
+    }
+}
+
+/// A Claude Code session on the machine, as `claude agents --json` lists it.
+public struct ClaudeAgentInfo: Decodable, Identifiable, Sendable, Equatable, Hashable {
+    /// The background agent's id, for `claude attach`. Nil for an interactive session.
+    public let id: String?
+    public let pid: Int?
+    public let name: String?
+    public let cwd: String
+    /// `background` or `interactive`.
+    public let kind: String
+    public let sessionId: String
+    /// A background agent's state, such as `running` or `blocked` (waiting for you).
+    public let state: String?
+    /// An interactive session's status: `idle` or `busy`.
+    public let status: String?
+
+    public var isBackground: Bool { kind == "background" }
+    public var isWaitingForYou: Bool { state == "blocked" }
+    public var displayName: String { name ?? (cwd as NSString).lastPathComponent }
+
+    /// Lists the machine's Claude Code sessions as JSON.
+    public static var listCommand: String {
+        "exec /bin/sh -c " + ClaudeCommand.quote(#"""
+            export PATH="$HOME/.local/bin:$HOME/.claude/local:$PATH"
+            exec "${SHELL:-/bin/sh}" -lc 'export PATH="$HOME/.local/bin:$HOME/.claude/local:$PATH"; exec claude agents --json'
+            """#)
+    }
+
+    public static func parse(_ output: String) -> [ClaudeAgentInfo] {
+        (try? JSONDecoder().decode([ClaudeAgentInfo].self, from: Data(output.utf8))) ?? []
     }
 }

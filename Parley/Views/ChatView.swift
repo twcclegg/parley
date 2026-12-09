@@ -6,6 +6,8 @@ struct ChatView: View {
     @State private var followsEnd = true
     @State private var showingAgentScreen = false
     @State private var showingShell = false
+    @State private var showingAgents = false
+    @State private var openAgent: ClaudeAgentInfo?
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -62,8 +64,17 @@ struct ChatView: View {
         .toolbar {
             ToolbarItem(placement: .principal) {
                 VStack(spacing: 0) {
-                    Text(session.host.displayName).font(.headline)
-                    Text(session.host.directory).font(.caption).foregroundStyle(.secondary)
+                    Text(session.title).font(.headline)
+                    Text(session.subtitle).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            if session.background == nil {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button { showingAgents = true } label: {
+                        Label("Agents", systemImage: "square.stack.3d.up")
+                    }
+                    .badge(session.waitingAgents)
+                    .accessibilityValue(session.waitingAgents > 0 ? "\(session.waitingAgents) waiting for you" : "")
                 }
             }
             ToolbarItem(placement: .topBarTrailing) {
@@ -80,9 +91,19 @@ struct ChatView: View {
                 .presentationBackgroundInteraction(.enabled(upThrough: .medium))
         }
         .sheet(isPresented: $showingAgentScreen) {
-            ShellView(shell: session.agentTerminal, hostName: "Claude on \(session.host.displayName)")
+            ShellView(shell: session.agentTerminal, hostName: session.background == nil ? "Claude on \(session.host.displayName)" : session.title)
                 .presentationDetents([.large, .medium])
                 .presentationBackgroundInteraction(.enabled(upThrough: .medium))
+        }
+        .sheet(isPresented: $showingAgents) {
+            AgentsView(session: session) { agent in
+                showingAgents = false
+                openAgent = agent
+            }
+            .presentationDetents([.medium, .large])
+        }
+        .navigationDestination(item: $openAgent) { agent in
+            ChatView(session: AppModel.shared.session(for: session.host, agent: agent))
         }
         .environment(\.runInShell) { command in
             session.shell.insert(command)
@@ -117,7 +138,7 @@ private struct StartView: View {
             ContentUnavailableView(
                 "Ready",
                 systemImage: "sparkles",
-                description: Text("Ask Claude to do something in \(session.host.directory).")
+                description: Text("Ask Claude to do something in \(session.subtitle).")
             )
         case .ended:
             EmptyView()
