@@ -107,3 +107,22 @@ import Testing
         #expect(TmuxAgent.parseLocation("missing\n") == .noSession)
     }
 }
+
+@Suite struct ClaudeAgentInfoTests {
+    @Test func readsTheAgentList() throws {
+        let output = """
+            [
+              {"id": "be9a5d99", "cwd": "/home/a/git/fleet", "kind": "background", "startedAt": 1, "sessionId": "be9a5d99-2a2a", "name": "Fleet (2)", "state": "blocked"},
+              {"pid": 84436, "cwd": "/home/a/agent", "kind": "interactive", "startedAt": 2, "sessionId": "0f63469d", "name": "agent-36", "status": "busy"}
+            ]
+            """
+        let agents = ClaudeAgentInfo.parse(output)
+        #expect(agents.count == 2)
+        #expect(agents[0].isBackground && agents[0].isWaitingForYou && agents[0].displayName == "Fleet (2)")
+        #expect(!agents[1].isBackground && agents[1].status == "busy")
+        let tmux = try #require(TmuxAgent.background(agents[0]))
+        #expect(tmux.session == "parley-be9a5d99" && tmux.sessionId == "be9a5d99-2a2a" && tmux.isBackground)
+        #expect(TmuxAgent.background(agents[1]) == nil)
+        #expect(ClaudeAgentInfo.parse("not json").isEmpty)
+    }
+}

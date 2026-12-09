@@ -35,7 +35,12 @@ final class ChatSession {
     /// A terminal showing the agent's own screen, as at the machine.
     @ObservationIgnored private(set) lazy var agentTerminal = ShellSession(
         host: { [unowned self] in self.host }, keys: keys, prompter: prompter, command: agent.attachCommand)
-    let agent = TmuxAgent()
+    let agent: TmuxAgent
+    /// The background agent this conversation is with, or nil for the machine's own agent.
+    let background: ClaudeAgentInfo?
+    /// The machine's background agents, as last listed. Only the machine's own agent's
+    /// conversation keeps this up to date.
+    private(set) var backgroundAgents: [ClaudeAgentInfo] = []
     private var connection: SSHConnection?
     /// Follows the transcript file on the server.
     private var output: SSHExecChannel?
@@ -50,8 +55,10 @@ final class ChatSession {
     /// plenty to show.
     private static let initialBytes = 1_500_000
 
-    init(host: Host, store: HostStore, keys: DeviceKeyStore, prompter: HostKeyPrompter) {
+    init(host: Host, background: ClaudeAgentInfo? = nil, store: HostStore, keys: DeviceKeyStore, prompter: HostKeyPrompter) {
         self.host = host
+        self.background = background
+        self.agent = background.flatMap(TmuxAgent.background) ?? TmuxAgent()
         self.store = store
         self.keys = keys
         self.prompter = prompter
@@ -77,6 +84,21 @@ final class ChatSession {
         } else {
             transcript.notice("That image couldn't be read or is too large to send.", isError: true)
         }
+    }
+
+    var title: String { background?.displayName ?? host.displayName }
+    var subtitle: String { background.map { ($0.cwd as NSString).abbreviatingWithTildeInPath } ?? host.directory }
+
+    /// Background agents waiting for you.
+    var waitingAgents: Int { backgroundAgents.filter(\.isWaitingForYou).count }
+
+    /// Lists the machine's Claude Code sessions.
+    func refreshAgents() async {
+        guard background == nil, let connection,
+            let output = try? await connection.run(ClaudeAgentInfo.listCommand).stdout
+        else { return }
+        let agents = ClaudeAgentInfo.parse(output).filter(\.isBackground)
+        if agents != backgroundAgents { backgroundAgents = agents }
     }
 
     /// Whether Claude is waiting for an answer on its screen.
@@ -113,6 +135,7 @@ final class ChatSession {
             self.connection = connection
             switch TmuxAgent.parseLocation(try await connection.run(agent.locateCommand).stdout) {
             case .noSession:
+                if let background { throw AgentGone(name: background.displayName) }
                 throw NoAgent(host: host.displayName, session: agent.session)
             case .none:
                 break
@@ -152,6 +175,9 @@ final class ChatSession {
 
     /// Leaves the agent running and closes the connection.
     func disconnect() async {
+        if let close = agent.closeCommand, let connection {
+            _ = try? await connection.run(close)
+        }
         closeConnection()
         phase = .ended(nil)
     }
@@ -188,6 +214,11 @@ final class ChatSession {
             await output?.close()
             await connection?.close()
         }
+    }
+
+    struct AgentGone: LocalizedError {
+        let name: String
+        var errorDescription: String? { "Couldn't open the background agent \(name). It may have finished or been stopped." }
     }
 
     struct NoAgent: LocalizedError {
@@ -296,6 +327,7 @@ final class ChatSession {
         var ticks = 0
         while generation == self.generation, phase == .connected {
             await refreshScreen()
+            if ticks % 20 == 0 { await refreshAgents() }
             ticks += 1
             if ticks % 10 == 0, let connection,
                 case .file(let path, let size)? = try? TmuxAgent.parseLocation(await connection.run(agent.locateCommand).stdout),
@@ -331,6 +363,16 @@ final class ChatSession {
 @MainActor @Observable
 final class SessionStore {
     private var sessions: [Host.ID: ChatSession] = [:]
+    /// Conversations with background agents, by server and agent.
+    private var agentSessions: [String: ChatSession] = [:]
+
+    func session(for host: Host, agent: ClaudeAgentInfo, store: HostStore, keys: DeviceKeyStore, prompter: HostKeyPrompter) -> ChatSession {
+        let key = "\(host.id.uuidString)/\(agent.id ?? agent.sessionId)"
+        if let session = agentSessions[key] { return session }
+        let session = ChatSession(host: host, background: agent, store: store, keys: keys, prompter: prompter)
+        agentSessions[key] = session
+        return session
+    }
 
     func session(for host: Host, store: HostStore, keys: DeviceKeyStore, prompter: HostKeyPrompter) -> ChatSession {
         AppModel.shared.noteOpened(host)
@@ -346,9 +388,15 @@ final class SessionStore {
         await sessions[id]?.disconnect()
         sessions[id]?.shell.close()
         sessions[id] = nil
+        for (key, session) in agentSessions where key.hasPrefix(id.uuidString + "/") {
+            await session.disconnect()
+            session.shell.close()
+            agentSessions[key] = nil
+        }
     }
 
     func resumeDropped() async {
         for session in sessions.values { await session.resumeIfDropped() }
+        for session in agentSessions.values { await session.resumeIfDropped() }
     }
 }

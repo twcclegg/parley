@@ -1,4 +1,5 @@
 import Foundation
+import ParleyCore
 
 /// The app's stores, shared by its windows and by the actions Siri and Shortcuts run.
 @MainActor
@@ -14,6 +15,10 @@ final class AppModel {
 
     func session(for host: Host) -> ChatSession {
         sessions.session(for: host, store: hosts, keys: keys, prompter: prompter)
+    }
+
+    func session(for host: Host, agent: ClaudeAgentInfo) -> ChatSession {
+        sessions.session(for: host, agent: agent, store: hosts, keys: keys, prompter: prompter)
     }
 
     /// The server to use when a request doesn't name one: the last one opened, or else the
