@@ -22,6 +22,7 @@
 		33A8895102D7B3ABB9516191 /* MarkdownText.swift in Sources */ = {isa = PBXBuildFile; fileRef = 90F193E0FEAF35772F2316AD /* MarkdownText.swift */; };
 		3B2E099E4BE540D1DBA35674 /* TranscriptItemView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 18079BEA2C3FE3961AF9657F /* TranscriptItemView.swift */; };
 		4E5FDC1C2E7DAB5A8BA09A7E /* ComposerField.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D7202C9A409B407B3795A5B /* ComposerField.swift */; };
+		5452C849B390AE17BBF0F668 /* AgentsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0F08BDF6146F9964447B72A3 /* AgentsView.swift */; };
 		55349B2F61ED3B7755FD8402 /* Skills.skillsbundle in Resources */ = {isa = PBXBuildFile; fileRef = 2C9DB2EA1B77700004C61C64 /* Skills.skillsbundle */; };
 		76CF83256BA846DB15E16AEE /* Glass.swift in Sources */ = {isa = PBXBuildFile; fileRef = FBE3F8A4594772D4C7F0CB4B /* Glass.swift */; };
 		7CBFE13B34E90A2B02EA66A1 /* ChatSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = 43226FB2712346D3DE0042BA /* ChatSession.swift */; };
@@ -40,6 +41,7 @@
 
 /* Begin PBXFileReference section */
 		0D7202C9A409B407B3795A5B /* ComposerField.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ComposerField.swift; sourceTree = "<group>"; };
+		0F08BDF6146F9964447B72A3 /* AgentsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentsView.swift; sourceTree = "<group>"; };
 		18079BEA2C3FE3961AF9657F /* TranscriptItemView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptItemView.swift; sourceTree = "<group>"; };
 		1E0605B04EA35AA758359EDD /* ChatSession+Siri.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ChatSession+Siri.swift"; sourceTree = "<group>"; };
 		2566E61926555FC1B44EDC09 /* Parley.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Parley.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -106,6 +108,7 @@
 		60599851DC94A29772D313CD /* Views */ = {
 			isa = PBXGroup;
 			children = (
+				0F08BDF6146F9964447B72A3 /* AgentsView.swift */,
 				4EE640CBE80FC9F085F82CAB /* ChatView.swift */,
 				9FE1F01E70DBA58189EBB885 /* Composer.swift */,
 				0D7202C9A409B407B3795A5B /* ComposerField.swift */,
@@ -272,6 +275,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				5452C849B390AE17BBF0F668 /* AgentsView.swift in Sources */,
 				315FF8E97AD31166F8A7F732 /* AppModel.swift in Sources */,
 				22BB93D6049A2993B6977C1A /* ChatSession+Siri.swift in Sources */,
 				7CBFE13B34E90A2B02EA66A1 /* ChatSession.swift in Sources */,
