@@ -126,6 +126,17 @@ public struct TmuxAgent: Sendable, Equatable {
             """)
     }
 
+    /// Saves what arrives on stdin as `~/.parley/uploads/<folder>/<name>` and prints its path.
+    /// A folder per file keeps its own name, so Claude and you see the name it had.
+    public static func uploadCommand(name: String, folder: String) -> String {
+        let dir = #""$HOME/.parley/uploads"/"# + ClaudeCommand.quote(FileAttachment.safeName(folder))
+        let file = ClaudeCommand.quote(FileAttachment.safeName(name))
+        return sh("""
+            d=\(dir)
+            mkdir -p "$d" && cat > "$d"/\(file) && printf '%s\\n' "$d"/\(file)
+            """)
+    }
+
     /// Opens the session itself, for a terminal: the same screen as at the machine.
     public var attachCommand: String {
         Self.sh("exec tmux attach -t \(target)")

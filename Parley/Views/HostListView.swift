@@ -62,6 +62,15 @@ struct HostListView: View {
                 DeviceKeyView()
             }
         }
+        // A file shared to Parley from another app goes to the last server's conversation,
+        // ready to send.
+        .onOpenURL { url in
+            guard url.isFileURL, let host = AppModel.shared.defaultHost else { return }
+            AppModel.shared.session(for: host).addFiles([url])
+            // Files opened from another app arrive in Documents/Inbox; the session keeps a copy.
+            if url.path.contains("/Documents/Inbox/") { try? FileManager.default.removeItem(at: url) }
+            if path != [host.id] { path = [host.id] }
+        }
     }
 }
 

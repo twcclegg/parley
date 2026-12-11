@@ -25,6 +25,10 @@ final class ChatSession {
     var draft = ""
     /// Images to send with the next message.
     var attachments: [ImageAttachment] = []
+    /// Files to send with the next message.
+    var files: [FileAttachment] = []
+    /// How far the files being sent have got, from 0 to 1, while they upload.
+    private(set) var uploadProgress: Double?
 
     private let store: HostStore
     private let keys: DeviceKeyStore
@@ -65,7 +69,8 @@ final class ChatSession {
     }
 
     var canSend: Bool {
-        phase == .connected && (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty)
+        phase == .connected && uploadProgress == nil
+            && (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty || !files.isEmpty)
     }
 
     func addImages(_ images: [UIImage]) {
@@ -76,6 +81,40 @@ final class ChatSession {
                 transcript.notice("That image is too large to send.", isError: true)
             }
         }
+    }
+
+    /// Adds files to send, copying each into the app first: a file from another app may only
+    /// be readable for a moment.
+    func addFiles(_ urls: [URL]) {
+        for url in urls {
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            do {
+                let copy = try Self.uploadsFolder().appendingPathComponent(UUID().uuidString)
+                try FileManager.default.createDirectory(at: copy, withIntermediateDirectories: true)
+                let destination = copy.appendingPathComponent(url.lastPathComponent)
+                try FileManager.default.copyItem(at: url, to: destination)
+                let size = (try? destination.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                files.append(FileAttachment(name: url.lastPathComponent, size: size, url: destination))
+            } catch {
+                transcript.notice("Couldn't add \(url.lastPathComponent): \(error.localizedDescription)", isError: true)
+            }
+        }
+    }
+
+    func notice(_ text: String) {
+        transcript.notice(text, isError: true)
+    }
+
+    func removeFile(_ file: FileAttachment) {
+        files.removeAll { $0.id == file.id }
+        try? FileManager.default.removeItem(at: file.url.deletingLastPathComponent())
+    }
+
+    private static func uploadsFolder() throws -> URL {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Uploads", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        return folder
     }
 
     func addImageData(_ data: Data) {
@@ -233,25 +272,49 @@ final class ChatSession {
 
     func sendDraft() async {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        let images = attachments
-        guard !text.isEmpty || !images.isEmpty, phase == .connected else { return }
+        let images = attachments, files = self.files
+        guard !text.isEmpty || !images.isEmpty || !files.isEmpty, phase == .connected, uploadProgress == nil else { return }
         draft = ""
         attachments = []
+        self.files = []
         do {
-            try await submit(text, images: images)
+            try await submit(text, images: images, files: files)
+            for file in files { try? FileManager.default.removeItem(at: file.url.deletingLastPathComponent()) }
         } catch {
             draft = text
             attachments = images
+            self.files = files
         }
     }
 
     /// Types a message into Claude Code, as if at the machine. Pictures go to the server first,
     /// and their paths go in the message for Claude to open. If it can't be sent, the
     /// transcript says so and this throws.
-    func submit(_ text: String, images: [ImageAttachment] = []) async throws {
+    func submit(_ text: String, images: [ImageAttachment] = [], files: [FileAttachment] = []) async throws {
+        defer { uploadProgress = nil }
         do {
             guard await ensureConnected(), let connection else { throw SSHError.connectionClosed }
             var message = text
+            var paths: [String] = []
+            let total = max(1, files.reduce(0) { $0 + $1.size })
+            var done = 0
+            if !files.isEmpty { uploadProgress = 0 }
+            for file in files {
+                let before = done
+                let saved = try await connection.run(
+                    TmuxAgent.uploadCommand(name: file.name, folder: String(file.id.uuidString.prefix(8)).lowercased()),
+                    inputFile: file.url
+                ) { [weak self] sent in
+                    Task { @MainActor in self?.uploadProgress = Double(before + sent) / Double(total) }
+                }
+                done += file.size
+                let path = saved.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard saved.status == 0, !path.isEmpty else { throw SendError(detail: saved.stderr) }
+                paths.append(path)
+            }
+            if !paths.isEmpty {
+                message += (message.isEmpty ? "" : "\n\n") + paths.joined(separator: "\n")
+            }
             for image in images {
                 let ext = image.mediaType == "image/png" ? "png" : "jpg"
                 let saved = try await connection.run(TmuxAgent.uploadCommand(name: "\(image.id.uuidString.lowercased()).\(ext)"), input: image.data)

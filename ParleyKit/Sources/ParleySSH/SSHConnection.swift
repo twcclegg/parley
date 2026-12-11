@@ -168,6 +168,34 @@ public final class SSHConnection: @unchecked Sendable {
         return (await exec.exitStatus, stdout, stderr)
     }
 
+    /// Runs a command with a file on its stdin, sent a piece at a time so a large file needn't
+    /// be in memory at once. `progress` hears how many bytes have gone.
+    public func run(
+        _ command: String, inputFile: URL, progress: (@Sendable (Int) -> Void)? = nil
+    ) async throws -> (status: Int?, stdout: String, stderr: String) {
+        let handle = try FileHandle(forReadingFrom: inputFile)
+        defer { try? handle.close() }
+        let exec = try await exec(command)
+        async let out = Self.collect(exec.stdout)
+        async let err = Self.collect(exec.stderr)
+        var sent = 0
+        do {
+            while let chunk = try handle.read(upToCount: 256 * 1024), !chunk.isEmpty {
+                try Task.checkCancellation()
+                try await exec.write(chunk)
+                sent += chunk.count
+                progress?(sent)
+            }
+        } catch {
+            await exec.close()
+            _ = await (out, err)
+            throw error
+        }
+        await exec.closeInput()
+        let (stdout, stderr) = await (out, err)
+        return (await exec.exitStatus, stdout, stderr)
+    }
+
     private static func collect(_ stream: AsyncStream<Data>) async -> String {
         var data = Data()
         for await chunk in stream { data.append(chunk) }

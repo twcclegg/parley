@@ -27,6 +27,7 @@ targets:
       - path: Parley
         excludes:
           - Skills.skillsbundle
+          - Info.plist
       - Icon
       # Siri's guide to Parley's actions, compiled by Xcode into the app.
       - path: Parley/Skills.skillsbundle
@@ -46,6 +47,8 @@ targets:
         "ASSETCATALOG_COMPILER_APPICON_NAME[sdk=xros*]": AppIcon
         TARGETED_DEVICE_FAMILY: "1,2"
         GENERATE_INFOPLIST_FILE: YES
+        # Merged into the generated one: lets other apps' share sheets open files in Parley.
+        INFOPLIST_FILE: Parley/Info.plist
         INFOPLIST_KEY_CFBundleDisplayName: Parley
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
