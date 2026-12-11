@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import ParleyCore
 
@@ -124,5 +125,34 @@ import Testing
         #expect(tmux.session == "parley-be9a5d99" && tmux.sessionId == "be9a5d99-2a2a" && tmux.isBackground)
         #expect(TmuxAgent.background(agents[1]) == nil)
         #expect(ClaudeAgentInfo.parse("not json").isEmpty)
+    }
+}
+
+@Suite struct FileAttachmentTests {
+    @Test func keepsNamesInsideTheUploadFolder() {
+        #expect(FileAttachment.safeName("report.zip") == "report.zip")
+        #expect(FileAttachment.safeName("../../.ssh/authorized_keys") == "-..-.ssh-authorized_keys")
+        #expect(FileAttachment.safeName(".hidden") == "hidden")
+        #expect(FileAttachment.safeName("  ") == "file")
+    }
+
+    @Test func savesUploadsUnderTheirOwnName() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        process.arguments = ["-c", TmuxAgent.uploadCommand(name: "it's here.zip", folder: "abc123")]
+        process.environment = ["HOME": home.path, "SHELL": "/bin/sh", "PATH": "/usr/bin:/bin"]
+        let input = Pipe(), output = Pipe()
+        process.standardInput = input
+        process.standardOutput = output
+        try process.run()
+        input.fileHandleForWriting.write(Data("PK".utf8))
+        try input.fileHandleForWriting.close()
+        process.waitUntilExit()
+        let path = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        #expect(path == home.path + "/.parley/uploads/abc123/it's here.zip\n")
+        #expect(try String(contentsOfFile: home.path + "/.parley/uploads/abc123/it's here.zip", encoding: .utf8) == "PK")
     }
 }

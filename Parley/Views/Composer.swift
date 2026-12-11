@@ -1,12 +1,16 @@
 import ParleyCore
 import PhotosUI
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Where you type: the system keyboard, with its suggestions and dictation. Paste or pick
 /// images to send them to Claude with the message.
 struct Composer: View {
     @Bindable var session: ChatSession
     @State private var pickedPhotos: [PhotosPickerItem] = []
+    @State private var showingPhotos = false
+    @State private var showingFiles = false
+    @State private var dropTargeted = false
 
     var body: some View {
         VStack(spacing: 8) {
@@ -25,6 +29,20 @@ struct Composer: View {
                         .padding(.horizontal, 16)
                     }
                 }
+            }
+            if !session.files.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(session.files) { file in
+                            FileChip(file: file) { session.removeFile(file) }
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                }
+            }
+            if let progress = session.uploadProgress {
+                ProgressView(value: progress) { Text("Sending files…").font(.caption) }
+                    .padding(.horizontal, 16)
             }
             if !session.attachments.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -47,8 +65,11 @@ struct Composer: View {
             }
             ParleyGlassGroup(spacing: 10) {
                 HStack(alignment: .bottom, spacing: 10) {
-                    PhotosPicker(selection: $pickedPhotos, maxSelectionCount: 10, matching: .images) {
-                        Label("Add Photos", systemImage: "plus")
+                    Menu {
+                        Button("Photos", systemImage: "photo.on.rectangle") { showingPhotos = true }
+                        Button("Files", systemImage: "folder") { showingFiles = true }
+                    } label: {
+                        Label("Add Photos or Files", systemImage: "plus")
                             .labelStyle(.iconOnly)
                             .font(.body.weight(.semibold))
                             .frame(width: 26, height: 26)
@@ -87,6 +108,23 @@ struct Composer: View {
                 .padding(.bottom, 8)
             }
         }
+        .photosPicker(isPresented: $showingPhotos, selection: $pickedPhotos, maxSelectionCount: 10, matching: .images)
+        .fileImporter(isPresented: $showingFiles, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
+            switch result {
+            case .success(let urls): session.addFiles(urls)
+            case .failure(let error): session.notice("Couldn't open that file: \(error.localizedDescription)")
+            }
+        }
+        // Drop images or files here, as from Files or Safari beside Parley.
+        .onDrop(of: [.item], isTargeted: $dropTargeted) { providers in
+            for provider in providers { receive(provider) }
+            return !providers.isEmpty
+        }
+        .overlay {
+            if dropTargeted {
+                RoundedRectangle(cornerRadius: 22).strokeBorder(.tint, lineWidth: 2).padding(4)
+            }
+        }
         .onChange(of: pickedPhotos) { _, items in
             guard !items.isEmpty else { return }
             pickedPhotos = []
@@ -100,6 +138,38 @@ struct Composer: View {
         }
     }
 
+    /// Takes a dropped item: a picture goes in as an image, anything else as a file.
+    private func receive(_ provider: NSItemProvider) {
+        let name = provider.suggestedName
+        let isImage = provider.hasItemConformingToTypeIdentifier(UTType.image.identifier)
+            && !provider.hasItemConformingToTypeIdentifier(UTType.pdf.identifier)
+        if isImage {
+            _ = provider.loadDataRepresentation(for: .image) { data, _ in
+                guard let data else { return }
+                Task { @MainActor in session.addImageData(data) }
+            }
+            return
+        }
+        let type = provider.registeredContentTypes.first ?? .data
+        _ = provider.loadFileRepresentation(for: type, openInPlace: false) { url, _, _ in
+            // The file is only there until this returns: copy it now.
+            guard let url else { return }
+            let holding = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            var filename = name ?? url.lastPathComponent
+            if name != nil, let ext = type.preferredFilenameExtension, !filename.hasSuffix("." + ext) {
+                filename += "." + ext
+            }
+            let copy = holding.appendingPathComponent(FileAttachment.safeName(filename))
+            guard (try? FileManager.default.createDirectory(at: holding, withIntermediateDirectories: true)) != nil,
+                (try? FileManager.default.copyItem(at: url, to: copy)) != nil
+            else { return }
+            Task { @MainActor in
+                session.addFiles([copy])
+                try? FileManager.default.removeItem(at: holding)
+            }
+        }
+    }
+
     private var matchingCommands: [SlashCommand] {
         let draft = session.draft
         guard draft.hasPrefix("/"), !draft.contains(" ") else { return [] }
@@ -108,6 +178,41 @@ struct Composer: View {
             .filter { typed.isEmpty || $0.name.lowercased().hasPrefix(typed) }
             .prefix(12)
             .map { $0 }
+    }
+}
+
+/// A file waiting to be sent: its name and size, and a button to take it out.
+private struct FileChip: View {
+    let file: FileAttachment
+    let remove: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "doc.zipper".withFallback(for: file.name))
+                .font(.title3)
+                .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(file.name).font(.subheadline).lineLimit(1).truncationMode(.middle)
+                Text(file.size.formatted(.byteCount(style: .file))).font(.caption).foregroundStyle(.secondary)
+            }
+            Button("Remove", systemImage: "xmark.circle.fill", action: remove)
+                .labelStyle(.iconOnly)
+                .foregroundStyle(.secondary)
+                .buttonStyle(.plain)
+        }
+        .frame(maxWidth: 240)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(.fill.tertiary, in: .rect(cornerRadius: 14))
+        .accessibilityElement(children: .combine)
+    }
+}
+
+private extension String {
+    /// A zipper icon for archives, else a plain document.
+    func withFallback(for name: String) -> String {
+        let archive = ["zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "rar"]
+        return archive.contains((name as NSString).pathExtension.lowercased()) ? self : "doc"
     }
 }
 
