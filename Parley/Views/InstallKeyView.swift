@@ -66,13 +66,7 @@ struct InstallKeyView: View {
             let key = try keys.deviceKey()
             let host = self.host
             let prompter = self.prompter
-            let connection = try await SSHConnection.connect(
-                host: host.hostname,
-                port: host.port,
-                username: host.username,
-                authentication: [.password(password)],
-                validateHostKey: { line in await prompter.validate(line, for: host) }
-            )
+            let connection = try await SSHConnection.connect(to: host, authentication: [.password(password)], prompter: prompter)
             let line = ClaudeCommand.quote(key.publicKeyLine)
             let script =
                 "umask 077; mkdir -p ~/.ssh && touch ~/.ssh/authorized_keys && (grep -qxF \(line) ~/.ssh/authorized_keys || printf '%s\\n' \(line) >> ~/.ssh/authorized_keys)"
@@ -86,7 +80,7 @@ struct InstallKeyView: View {
                 outcome = .failed("The server couldn't add the key." + (detail.isEmpty ? "" : " " + detail))
             }
         } catch {
-            outcome = .failed(prompter.mismatch(for: host) ?? ChatSession.describe(error))
+            outcome = .failed(prompter.mismatch(for: host, after: error) ?? ChatSession.describe(error))
         }
     }
 }

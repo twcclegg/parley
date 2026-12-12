@@ -32,5 +32,14 @@ let package = Package(
             dependencies: ["ParleyCore"],
             resources: [.copy("Fixtures")]
         ),
+        .testTarget(
+            name: "ParleySSHTests",
+            dependencies: [
+                "ParleySSH",
+                .product(name: "NIOCore", package: "swift-nio"),
+                .product(name: "NIOPosix", package: "swift-nio"),
+                .product(name: "NIOSSH", package: "swift-nio-ssh"),
+            ]
+        ),
     ]
 )

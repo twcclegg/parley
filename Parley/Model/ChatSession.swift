@@ -126,7 +126,12 @@ final class ChatSession {
     }
 
     var title: String { background?.displayName ?? host.displayName }
-    var subtitle: String { background.map { ($0.cwd as NSString).abbreviatingWithTildeInPath } ?? host.directory }
+    var directory: String { background.map { ($0.cwd as NSString).abbreviatingWithTildeInPath } ?? host.directory }
+    /// The folder and, for a server with several addresses, the one in use.
+    var subtitle: String {
+        guard phase == .connected, host.addresses.count > 1, let connection else { return directory }
+        return "\(directory) · \(connection.host)"
+    }
 
     /// Background agents waiting for you.
     var waitingAgents: Int { backgroundAgents.filter(\.isWaitingForYou).count }
@@ -160,13 +165,7 @@ final class ChatSession {
             let key = try keys.deviceKey()
             let host = self.host
             let prompter = self.prompter
-            let connection = try await SSHConnection.connect(
-                host: host.hostname,
-                port: host.port,
-                username: host.username,
-                authentication: [.privateKey(key.privateKey)],
-                validateHostKey: { line in await prompter.validate(line, for: host) }
-            )
+            let connection = try await SSHConnection.connect(to: host, authentication: [.privateKey(key.privateKey)], prompter: prompter)
             guard generation == self.generation else {
                 await connection.close()
                 return
@@ -187,7 +186,7 @@ final class ChatSession {
         } catch {
             guard generation == self.generation else { return }
             closeConnection()
-            let reason = prompter.mismatch(for: host) ?? Self.describe(error)
+            let reason = prompter.mismatch(for: host, after: error) ?? Self.describe(error)
             phase = .ended(reason)
             transcript.notice(reason, isError: true)
         }
@@ -221,8 +220,10 @@ final class ChatSession {
         phase = .ended(nil)
     }
 
-    /// After the app comes back from the background: reconnect if the connection dropped.
+    /// After the app comes back from the background, or the network changes: reconnect if the connection dropped.
     func resumeIfDropped() async {
+        // An upload can hold up the check that the connection answers.
+        guard uploadProgress == nil else { return }
         switch phase {
         case .ended(let reason) where reason != nil:
             await start()
