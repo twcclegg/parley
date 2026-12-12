@@ -13,6 +13,7 @@ public enum SSHAuthentication: Sendable {
 
 public enum SSHError: Error, LocalizedError, Sendable {
     case hostKeyRejected
+    case wrongServer
     case authenticationFailed
     case connectionClosed
     case commandRefused
@@ -21,6 +22,8 @@ public enum SSHError: Error, LocalizedError, Sendable {
         switch self {
         case .hostKeyRejected:
             return "The server's host key wasn't trusted, so Parley didn't sign in."
+        case .wrongServer:
+            return "The machine at that address isn't this server: its host key is different."
         case .authenticationFailed:
             return "The server didn't accept this device's key. Install the key on the server, then try again."
         case .connectionClosed:
@@ -31,63 +34,104 @@ public enum SSHError: Error, LocalizedError, Sendable {
     }
 }
 
+/// What to make of the host key a server presented.
+public enum HostKeyVerdict: Sendable {
+    case trusted
+    /// It isn't this server's key: that address leads to some other machine from here.
+    case wrongServer
+    /// The person was asked and said no.
+    case declined
+}
+
 /// One SSH connection to a server.
 public final class SSHConnection: @unchecked Sendable {
     private let channel: Channel
+    /// Which of the server's addresses this connection goes to.
+    public let host: String
 
-    private init(channel: Channel) {
+    private init(channel: Channel, host: String) {
         self.channel = channel
+        self.host = host
     }
 
-    /// Connects and signs in. `validateHostKey` decides whether to trust the server's host key;
-    /// it gets the key as an OpenSSH public key line.
+    /// Connects to whichever of a server's addresses answers, and signs in. `validateHostKey`
+    /// decides whether to trust the host key found at an address; it gets the address and the
+    /// key as an OpenSSH public key line.
+    ///
+    /// A private address can belong to some other machine on another network. One that presents
+    /// the wrong key, or doesn't speak SSH, is passed over for the next, before signing in.
     public static func connect(
-        host: String,
+        hosts: [String],
         port: Int,
         username: String,
         authentication: [SSHAuthentication],
-        validateHostKey: @escaping @Sendable (String) async -> Bool
+        handshakeTimeout: TimeAmount = .seconds(10),
+        validateHostKey: @escaping @Sendable (_ host: String, _ keyLine: String) async -> HostKeyVerdict
     ) async throws -> SSHConnection {
-        let group = MultiThreadedEventLoopGroup.singleton
-        let authenticated = OnceResult(group.next().makePromise(of: Void.self))
+        var remaining = hosts
+        var failure: Error?
+        while true {
+            let host: String, channel: Channel
+            do {
+                (host, channel) = try await AddressRace.connect(remaining, port: port)
+            } catch {
+                // Why an address that answered was no good says more than that others didn't.
+                throw failure ?? error
+            }
+            do {
+                try await signIn(
+                    on: channel, username: username, authentication: authentication, handshakeTimeout: handshakeTimeout
+                ) { line in await validateHostKey(host, line) }
+                return SSHConnection(channel: channel, host: host)
+            } catch {
+                channel.close(promise: nil)
+                switch error {
+                case SSHError.authenticationFailed, SSHError.hostKeyRejected: throw error
+                default: break
+                }
+                if failure == nil { failure = error }
+                remaining.removeAll { $0 == host }
+                if remaining.isEmpty { throw failure ?? error }
+            }
+        }
+    }
+
+    private static func signIn(
+        on channel: Channel,
+        username: String,
+        authentication: [SSHAuthentication],
+        handshakeTimeout: TimeAmount,
+        validateHostKey: @escaping @Sendable (String) async -> HostKeyVerdict
+    ) async throws {
+        let authenticated = OnceResult(channel.eventLoop.makePromise(of: Void.self))
+        // Only until the host key arrives: after that, a person may be deciding about it.
+        let timer = channel.eventLoop.scheduleTask(in: handshakeTimeout) { authenticated.fail(SSHError.connectionClosed) }
+        defer { timer.cancel() }
         // swift-nio-ssh doesn't report running out of methods; it just stops. Fail here instead.
         let userAuth = UserAuthenticationDelegate(username: username, methods: authentication) {
             authenticated.fail(SSHError.authenticationFailed)
         }
-        let serverAuth = HostKeyDelegate(validate: validateHostKey)
-
-        let bootstrap = ClientBootstrap(group: group)
-            .connectTimeout(.seconds(15))
-            .channelOption(ChannelOptions.socketOption(.tcp_nodelay), value: 1)
-            .channelOption(ChannelOptions.socketOption(.so_keepalive), value: 1)
-            .channelInitializer { channel in
-                channel.eventLoop.makeCompletedFuture {
-                    let ssh = NIOSSHHandler(
-                        role: .client(.init(userAuthDelegate: userAuth, serverAuthDelegate: serverAuth)),
-                        allocator: channel.allocator,
-                        inboundChildChannelInitializer: nil
-                    )
-                    try channel.pipeline.syncOperations.addHandlers([
-                        ssh,
-                        AuthenticationWatcher(promise: authenticated, hostKeyDelegate: serverAuth),
-                    ])
-                }
-            }
-
-        let channel: Channel
+        let serverAuth = HostKeyDelegate { line in
+            timer.cancel()
+            return await validateHostKey(line)
+        }
         do {
-            channel = try await bootstrap.connect(host: host, port: port).get()
+            try await channel.eventLoop.submit {
+                let ssh = NIOSSHHandler(
+                    role: .client(.init(userAuthDelegate: userAuth, serverAuthDelegate: serverAuth)),
+                    allocator: channel.allocator,
+                    inboundChildChannelInitializer: nil
+                )
+                try channel.pipeline.syncOperations.addHandlers([
+                    ssh,
+                    AuthenticationWatcher(promise: authenticated, hostKeyDelegate: serverAuth),
+                ])
+            }.get()
+            try await channel.setOption(ChannelOptions.autoRead, value: true).get()
         } catch {
             authenticated.fail(error)
-            throw error
         }
-        do {
-            try await authenticated.future.get()
-        } catch {
-            try? await channel.close()
-            throw error
-        }
-        return SSHConnection(channel: channel)
+        try await authenticated.future.get()
     }
 
     /// Runs a command, with its stdin, stdout and stderr open as streams.
@@ -334,11 +378,12 @@ private final class UserAuthenticationDelegate: NIOSSHClientUserAuthenticationDe
 }
 
 private final class HostKeyDelegate: NIOSSHClientServerAuthenticationDelegate, @unchecked Sendable {
-    private let validate: @Sendable (String) async -> Bool
+    private let validate: @Sendable (String) async -> HostKeyVerdict
+    private let rejected = NIOLockedValueBox<SSHError?>(nil)
     /// Set when the host key check said no, so the failure can be reported as that.
-    var rejected = false
+    var rejection: SSHError? { rejected.withLockedValue { $0 } }
 
-    init(validate: @escaping @Sendable (String) async -> Bool) {
+    init(validate: @escaping @Sendable (String) async -> HostKeyVerdict) {
         self.validate = validate
     }
 
@@ -346,12 +391,16 @@ private final class HostKeyDelegate: NIOSSHClientServerAuthenticationDelegate, @
         let line = String(openSSHPublicKey: hostKey)
         let validate = self.validate
         Task {
-            if await validate(line) {
+            let rejection: SSHError
+            switch await validate(line) {
+            case .trusted:
                 validationCompletePromise.succeed(())
-            } else {
-                self.rejected = true
-                validationCompletePromise.fail(SSHError.hostKeyRejected)
+                return
+            case .wrongServer: rejection = .wrongServer
+            case .declined: rejection = .hostKeyRejected
             }
+            self.rejected.withLockedValue { $0 = rejection }
+            validationCompletePromise.fail(rejection)
         }
     }
 }
@@ -386,7 +435,7 @@ private final class AuthenticationWatcher: ChannelInboundHandler {
     }
 
     private func fail(_ error: Error) {
-        promise.fail(hostKeyDelegate.rejected ? SSHError.hostKeyRejected : error)
+        promise.fail(hostKeyDelegate.rejection ?? error)
     }
 }
 

@@ -71,13 +71,7 @@ final class ShellSession {
             let key = try keys.deviceKey()
             let host = self.host()
             let prompter = self.prompter
-            let connection = try await SSHConnection.connect(
-                host: host.hostname,
-                port: host.port,
-                username: host.username,
-                authentication: [.privateKey(key.privateKey)],
-                validateHostKey: { line in await prompter.validate(line, for: host) }
-            )
+            let connection = try await SSHConnection.connect(to: host, authentication: [.privateKey(key.privateKey)], prompter: prompter)
             guard generation == self.generation else {
                 await connection.close()
                 return

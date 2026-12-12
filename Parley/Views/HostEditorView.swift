@@ -7,11 +7,19 @@ struct HostEditorView: View {
     @State private var host: Host
     @State private var portText: String
     @State private var installing = false
+    @State private var otherAddresses: [AddressRow]
+
+    /// A row of its own, so that editing or deleting one doesn't disturb the others.
+    private struct AddressRow: Identifiable {
+        let id = UUID()
+        var text = ""
+    }
     private let isNew: Bool
 
     init(host: Host) {
         _host = State(initialValue: host)
         _portText = State(initialValue: String(host.port))
+        _otherAddresses = State(initialValue: (host.otherAddresses ?? []).map { AddressRow(text: $0) })
         isNew = host.hostname.isEmpty
     }
 
@@ -33,6 +41,20 @@ struct HostEditorView: View {
                 }
 
                 Section {
+                    ForEach($otherAddresses) { $row in
+                        TextField("Address", text: $row.text, prompt: Text("server.example.ts.net or 100.64.0.10"))
+                            .keyboardType(.URL)
+                            .plainEntry()
+                    }
+                    .onDelete { otherAddresses.remove(atOffsets: $0) }
+                    Button("Add Address", systemImage: "plus") { otherAddresses.append(AddressRow()) }
+                } header: {
+                    Text("Other Addresses")
+                } footer: {
+                    Text("More ways to reach the same server, such as its Tailscale address. Parley uses whichever answers, favouring Host, then these in order. All use the same port and must have the same host key.")
+                }
+
+                Section {
                     TextField("Folder", text: $host.directory, prompt: Text("~"))
                         .plainEntry()
                     TextField("Claude Command", text: $host.claudePath, prompt: Text("claude"))
@@ -46,9 +68,9 @@ struct HostEditorView: View {
                 Section {
                     Button("Install This Device's Key…", systemImage: "key.viewfinder") { installing = true }
                         .disabled(!host.isComplete)
-                    if known.key(for: host.endpoint) != nil {
+                    if host.endpoints.contains(where: { known.key(for: $0) != nil }) {
                         Button("Forget Saved Host Key", systemImage: "xmark.shield", role: .destructive) {
-                            known.forget(host.endpoint)
+                            host.endpoints.forEach(known.forget)
                         }
                     }
                 } header: {
@@ -56,6 +78,10 @@ struct HostEditorView: View {
                 } footer: {
                     Text("Parley signs in with this device's key. If the server accepts passwords, Parley can add the key for you; otherwise add it to ~/.ssh/authorized_keys yourself (see This Device's Key).")
                 }
+            }
+            .onChange(of: otherAddresses.map(\.text)) { _, texts in
+                let filled = texts.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+                host.otherAddresses = filled.isEmpty ? nil : filled
             }
             .navigationTitle(isNew ? "Add Server" : "Edit Server")
             .navigationBarTitleDisplayMode(.inline)

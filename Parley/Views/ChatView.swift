@@ -131,14 +131,14 @@ private struct StartView: View {
     var body: some View {
         switch session.phase {
         case .idle:
-            ProgressView("Connecting to \(session.host.hostname)…")
+            ProgressView("Connecting to \(session.host.displayName)…")
         case .connecting:
-            ProgressView("Connecting to \(session.host.hostname)…")
+            ProgressView("Connecting to \(session.host.displayName)…")
         case .connected:
             ContentUnavailableView(
                 "Ready",
                 systemImage: "sparkles",
-                description: Text("Ask Claude to do something in \(session.subtitle).")
+                description: Text("Ask Claude to do something in \(session.directory).")
             )
         case .ended:
             EmptyView()

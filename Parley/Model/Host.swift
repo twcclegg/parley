@@ -5,6 +5,9 @@ struct Host: Identifiable, Codable, Hashable, Sendable {
     var id = UUID()
     var name = ""
     var hostname = ""
+    /// Other addresses for the same server, such as one on a VPN. Optional so that servers
+    /// saved before this existed still load.
+    var otherAddresses: [String]?
     var port = 22
     var username = ""
     /// The folder Claude Code starts in. `~` is the home folder.
@@ -20,8 +23,20 @@ struct Host: Identifiable, Codable, Hashable, Sendable {
 
     var displayName: String { name.isEmpty ? hostname : name }
 
-    /// The key under which the server's host key is remembered.
-    var endpoint: String { port == 22 ? hostname.lowercased() : "[\(hostname.lowercased())]:\(port)" }
+    /// Every address to try, the preferred one first.
+    var addresses: [String] {
+        var seen = Set<String>()
+        return ([hostname] + (otherAddresses ?? []))
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty && seen.insert($0.lowercased()).inserted }
+    }
+
+    /// The key under which the host key found at an address is remembered.
+    func endpoint(_ address: String) -> String {
+        port == 22 ? address.lowercased() : "[\(address.lowercased())]:\(port)"
+    }
+
+    var endpoints: [String] { addresses.map(endpoint) }
 
     var isComplete: Bool {
         !hostname.trimmingCharacters(in: .whitespaces).isEmpty && !username.trimmingCharacters(in: .whitespaces).isEmpty
